@@ -14,8 +14,19 @@ import alertIcon from "@tabler/icons/outline/alert-triangle.svg?raw"
 import newChatIcon from "@tabler/icons/outline/message-plus.svg?raw"
 import retryIcon from "@tabler/icons/outline/refresh.svg?raw"
 import sparklesIcon from "@tabler/icons/outline/sparkles.svg?raw"
-import {aiChatSystemPrompt, streamAIChat, type AIChatAttachment, type AIChatTurn, type AINativeTurn, aiProtocol} from "../ai-chat"
-import {aiModelInfo, aiProviderModels, resolveAIModelEffort, type AIModelInfo, type AIReasoningDisplay} from "../ai-models"
+import chevronDown from "@tabler/icons/outline/chevron-down.svg?raw"
+import pencilIcon from "@tabler/icons/outline/pencil.svg?raw"
+import trashIcon from "@tabler/icons/outline/trash.svg?raw"
+import copyIcon from "@tabler/icons/outline/copy.svg?raw"
+import checkIcon from "@tabler/icons/outline/check.svg?raw"
+import searchIcon from "@tabler/icons/outline/search.svg?raw"
+import {aiChatSystemPrompt, generateAIChatTitle, streamAIChat, type AIChatAttachment, type AIChatTurn, aiProtocol} from "../ai-chat"
+import {AIProviderError} from "../ai-chat-types"
+import {aiModelInfo, aiProviderModels, aiTitleModel, resolveAIModelEffort, type AIModelInfo} from "../ai-models"
+import {
+  conversationTitle, sharedAIConversationStore, type AIAssistantMessage, type AIConversation, type AIConversationChange,
+  type AIConversationMessage, type AIConversationStore, type AIConversationSummary, type AIUserMessage,
+} from "../ai-conversations"
 import {isAIEffort, sharedAIProviderStore, type AIEffort, type AIProviderConfig, type AIProviderStore} from "../ai-provider"
 import {StreamingMarkdown, loadMarkdownMath} from "../ai-markdown"
 import {SiteLanguageController, t} from "../site-language"
@@ -24,24 +35,9 @@ import {aiMarkdownStyles} from "./ai-markdown.styles"
 
 const icon = (svg: string) => unsafeSVG(svg)
 
-type UserMessage = {id: string, role: "user", text: string, attachments: AIChatAttachment[]}
-type AssistantMessage = {
-  id: string
-  role: "assistant"
-  providerId: string
-  model: string
-  text: string
-  /** Reasoning as the model shows it: summary sections, or the raw chain of thought as one section. */
-  reasoning: string[]
-  reasoningDisplay: AIReasoningDisplay | null
-  thinkingStarted?: number
-  thinkingEnded?: number
-  status: "waiting" | "thinking" | "writing" | "done" | "stopped" | "error"
-  error?: string
-  stopReason?: string
-  native?: AINativeTurn
-}
-type ChatMessage = UserMessage | AssistantMessage
+type UserMessage = AIUserMessage
+type AssistantMessage = AIAssistantMessage
+type ChatMessage = AIConversationMessage
 
 const SELECTION_KEY = "webwriter.ai.chat.v1"
 type StoredSelection = {providerId?: string, model?: string, efforts?: Record<string, AIEffort>}
@@ -89,43 +85,78 @@ export function currentReasoningTitle(sections: readonly string[]) {
   return paragraph.replace(/[*_`#]/g, "")
 }
 
+/** An image attachment's contents as a Blob, for an object URL. */
+const attachmentBlob = (attachment: AIChatAttachment) => {
+  const binary = atob(attachment.data)
+  const bytes = new Uint8Array(binary.length)
+  for(let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+  return new Blob([bytes], {type: attachment.mimeType})
+}
+
+/** Saves a streaming answer at most this often, so a reload loses little of it. */
+const STREAM_SAVE_INTERVAL_MS = 2000
+
 const seconds = (message: AssistantMessage) => message.thinkingStarted
   ? Math.max(1, Math.round(((message.thinkingEnded ?? Date.now()) - message.thinkingStarted) / 1000)) : 0
 
 /**
- * The AI chat in the editor's sidebar: a conversation with any configured provider, streamed with
+ * The AI chat in the editor's sidebar: conversations with any configured provider, streamed with
  * the model's reasoning, rendered as Markdown with code and math, with attachments the selected
- * model can read.
+ * model can read. Conversations are saved (ai-conversations.ts) and linked to the open document;
+ * the history lists them. An answer keeps streaming when the user opens another conversation.
  */
 export class AIChatPanel extends LitElement {
   static properties = {
-    messages: {state: true},
+    documentKey: {attribute: false},
+    conversation: {state: true},
+    revision: {state: true},
+    history: {state: true},
+    historyOpen: {state: true},
+    historyQuery: {state: true},
+    renamingId: {state: true},
+    renameText: {state: true},
+    deletingId: {state: true},
+    copiedId: {state: true},
     draft: {state: true},
     attachments: {state: true},
     providers: {state: true},
     providerId: {state: true},
     model: {state: true},
     effort: {state: true},
-    busy: {state: true},
     notice: {state: true},
     dragging: {state: true},
     expanded: {state: true},
   }
 
   store: AIProviderStore = sharedAIProviderStore
-  private messages: ChatMessage[] = []
+  conversations: AIConversationStore = sharedAIConversationStore
+  /** The open document's settings ID, or a temporary key while it is unsaved. */
+  documentKey = ""
+  private conversation: AIConversation = this.blankConversation()
+  /** Advances when a streamed answer changes, to render it. */
+  private revision = 0
+  private history: AIConversationSummary[] = []
+  private historyOpen = false
+  private historyQuery = ""
+  private renamingId = ""
+  private renameText = ""
+  private deletingId = ""
+  private copiedId = ""
+  /** Answers streaming in this tab, by conversation. */
+  private readonly streams = new Map<string, AbortController>()
+  /** Conversations held in memory: the open one and those still streaming. */
+  private readonly live = new Map<string, AIConversation>()
+  private loadSequence = 0
   private draft = ""
   private attachments: AIChatAttachment[] = []
   private providers: AIProviderConfig[] = []
   private providerId = ""
   private model = ""
   private effort: AIEffort | "" = ""
-  private busy = false
   private notice = ""
   private dragging = false
   /** Reasoning blocks the user opened. */
   private expanded = new Set<string>()
-  private abort: AbortController | null = null
   private dragDepth = 0
   private stickToBottom = true
   private frame = 0
@@ -154,13 +185,70 @@ export class AIChatPanel extends LitElement {
     }
     /* The toolbox around the chat turns off text selection for its controls. */
     .thread {-webkit-user-select: text; user-select: text}
-    .thread {display: flex; flex-direction: column; gap: 1rem; max-width: 48rem; margin: 0 auto; padding-top: 1.75rem}
-    .new-chat {
-      position: absolute; z-index: 2; top: .4rem; right: .5rem; display: grid; place-items: center; width: 1.75rem; height: 1.75rem;
-      padding: .3rem; border: 0; border-radius: .45rem; color: #526b86; background: rgb(242 242 242 / 85%); cursor: pointer;
+    .thread {display: flex; flex-direction: column; gap: .5rem; max-width: 48rem; margin: 0 auto}
+
+    /* The title's text lines up with the messages (.85rem in, less the button's own .45rem padding),
+       the new chat button with the message box's edge. */
+    .header {display: flex; align-items: center; gap: .25rem; flex: 0 0 auto; padding: .5rem .6rem .6rem .4rem}
+    .history-button {
+      display: inline-flex; align-items: center; gap: .3rem; min-width: 0; max-width: 100%; height: 1.75rem; padding: 0 .45rem;
+      border: 0; border-radius: .45rem; background: transparent; cursor: pointer; font-weight: 600; color: #2f3742;
     }
-    .new-chat:hover {background: #e4e7eb; color: #2f3742}
-    .new-chat:focus-visible {outline: 2px solid #3977c7}
+    .history-button:hover, .history-button[aria-expanded="true"] {background: #e4e7eb}
+    .history-button .chevron {width: .85rem; height: .85rem; flex: 0 0 auto; color: #7d8998}
+    .history-title {overflow: hidden; text-overflow: ellipsis; white-space: nowrap}
+    .header-spacer {flex: 1}
+    .new-chat {
+      display: inline-flex; align-items: center; gap: .3rem; flex: 0 0 auto; height: 1.75rem; padding: 0 .5rem 0 .4rem;
+      border: 0; border-radius: .45rem; background: transparent; color: #526b86; cursor: pointer; font: inherit; font-size: .78rem;
+    }
+    .new-chat svg {width: 1rem; height: 1rem}
+    .new-chat:hover:not(:disabled) {background: #e4e7eb; color: #2f3742}
+    .new-chat:disabled {color: #a3adb9; cursor: default}
+    .new-chat:focus-visible {outline: 2px solid #3977c7; outline-offset: -2px}
+
+    .history {
+      position: fixed; inset: auto; margin: 0; padding: 0; box-sizing: border-box; display: none; flex-direction: column;
+      max-height: min(28rem, calc(100dvh - 6rem)); border: 1px solid #d5dde7; border-radius: .75rem; overflow: hidden;
+      color: #2f3742; background: #fff; box-shadow: 0 .75rem 2rem rgb(15 23 42 / 18%), 0 .1rem .3rem rgb(15 23 42 / 8%);
+      font: .8rem/1.35 system-ui, sans-serif;
+    }
+    .history:popover-open {display: flex}
+    .history-tools {display: flex; flex-direction: column; gap: .375rem; padding: .375rem}
+    .history-search {display: flex; align-items: center; gap: .4rem; box-sizing: border-box; height: 2rem; padding: 0 .55rem; border: 1px solid #dbe2ea; border-radius: .5rem}
+    .history-search:focus-within {border-color: #b4c0ce}
+    .history-search svg {width: .9rem; height: .9rem; color: #7d8998; flex: 0 0 auto}
+    .history-search input {flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; font: inherit; color: inherit; background: transparent}
+    .history-list {flex: 1; min-height: 0; overflow-y: auto; padding: 0 .375rem .375rem}
+    .history-row {position: relative; display: flex; align-items: center; border-radius: .45rem}
+    .history-row:hover, .history-row:focus-within {background: #eef3f9}
+    .history-row[aria-current="true"] {background: #e6effa}
+    .history-open {
+      flex: 1; min-width: 0; display: flex; align-items: center; gap: .4rem; padding: .4rem .5rem; border: 0; border-radius: .45rem;
+      background: transparent; cursor: pointer; text-align: left;
+    }
+    .history-open:focus-visible {outline: 2px solid #3977c7; outline-offset: -2px}
+    .history-open .history-title {flex: 1}
+    .history-actions {display: none; gap: .1rem; padding-right: .25rem}
+    .history-row:hover .history-actions, .history-row:focus-within .history-actions {display: flex}
+    .history-actions button {display: grid; place-items: center; width: 1.5rem; height: 1.5rem; padding: .25rem; border: 0; border-radius: .35rem; background: transparent; color: #64748b; cursor: pointer}
+    .history-actions button:hover {background: #dfe6ef; color: #2f3742}
+    .history-actions button.danger:hover {color: #a23a2c}
+    .history-row input {flex: 1; min-width: 0; margin: .2rem; padding: .25rem .4rem; border: 1px solid #b4c0ce; border-radius: .35rem; font: inherit; outline: 0}
+    .history-confirm {flex: 1; display: flex; align-items: center; gap: .4rem; padding: .3rem .5rem; color: #8a2d22}
+    .history-confirm span {flex: 1}
+    .history-confirm button {padding: .15rem .5rem; border: 1px solid #c8d2df; border-radius: .35rem; background: #fff; cursor: pointer; font-size: .72rem}
+    .history-confirm button.danger {border-color: #d9a29a; color: #8a2d22}
+    .history-empty {padding: 1.25rem .75rem; color: #64748b; text-align: center}
+
+    .actions {display: flex; gap: .1rem; margin-top: .125rem; opacity: 0; transition: var(--ww-ui-transition, opacity 120ms ease)}
+    .assistant:hover .actions, .assistant:focus-within .actions, .assistant.latest .actions {opacity: 1}
+    /* The row keeps its height while a button is hidden, so nothing moves when an answer ends. */
+    .actions {min-height: 1.5rem}
+    .actions button[hidden] {display: none}
+    .actions button {display: grid; place-items: center; width: 1.5rem; height: 1.5rem; padding: .275rem; border: 0; border-radius: .4rem; background: transparent; color: #64748b; cursor: pointer}
+    .actions button:hover {background: #e4e7eb; color: #2f3742}
+    .actions button:focus-visible {outline: 2px solid #3977c7; outline-offset: -2px}
 
     .empty {display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .4rem; height: 100%; padding: 1rem; text-align: center; color: #64748b}
     .empty .mark {width: 2rem; height: 2rem; color: #3977c7; opacity: .85}
@@ -276,7 +364,11 @@ export class AIChatPanel extends LitElement {
   connectedCallback() {
     super.connectedCallback()
     this.store.addEventListener("change", this.syncProviders)
+    this.conversations.addEventListener("change", this.handleConversationsChange)
+    this.conversations.addEventListener("relink", this.handleRelink)
+    this.conversations.addEventListener("streaming", this.handleRemoteStreaming)
     this.syncProviders()
+    void this.showDocument(this.documentKey)
     // Answers rendered before the formula renderer arrived show TeX until this update.
     void loadMarkdownMath().then(() => this.requestUpdate())
   }
@@ -284,7 +376,197 @@ export class AIChatPanel extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback()
     this.store.removeEventListener("change", this.syncProviders)
+    this.conversations.removeEventListener("change", this.handleConversationsChange)
+    this.conversations.removeEventListener("relink", this.handleRelink)
+    this.conversations.removeEventListener("streaming", this.handleRemoteStreaming)
     cancelAnimationFrame(this.frame)
+  }
+
+  protected willUpdate(changed: Map<string, unknown>) {
+    if(changed.has("documentKey") && changed.get("documentKey") !== undefined) void this.showDocument(this.documentKey)
+  }
+
+  // Conversations
+
+  private get messages(): ChatMessage[] {
+    return this.conversation.messages
+  }
+
+  /** Whether an answer is streaming in the open conversation, here or in another tab. */
+  private get busy() {
+    return this.streams.has(this.conversation.id) || this.conversations.streamingElsewhere(this.conversation.id)
+  }
+
+  private blankConversation(): AIConversation {
+    const now = Date.now()
+    return {id: uid(), title: "", documentKey: this.documentKey ?? "", createdAt: now, updatedAt: now, messages: []}
+  }
+
+  /** Opens the document's latest conversation, or a new one. */
+  private async showDocument(key: string) {
+    if(this.conversation.documentKey === key && (this.conversation.messages.length || !key)) return
+    const sequence = ++this.loadSequence
+    const latest = key ? await this.conversations.latest(key).catch(() => undefined) : undefined
+    if(sequence !== this.loadSequence || this.documentKey !== key) return
+    // A chat begun while this was loading stays open.
+    if(this.conversation.messages.length && this.conversation.documentKey === key) return
+    this.openConversation(latest ? this.live.get(latest.id) ?? latest : {...this.blankConversation(), documentKey: key})
+  }
+
+  private openConversation(conversation: AIConversation) {
+    this.conversation = conversation
+    // Only the open conversation and streaming ones stay in memory.
+    for(const id of this.live.keys()) if(id !== conversation.id && !this.streams.has(id)) this.live.delete(id)
+    this.live.set(conversation.id, conversation)
+    this.expanded = new Set()
+    this.notice = ""
+    this.stickToBottom = true
+    // The conversation goes on with the model it used last, if it is still available.
+    const provider = this.providers.find(item => item.id === conversation.providerId)
+    if(provider && conversation.model) {
+      this.providerId = provider.id
+      this.model = conversation.model
+      this.applyEffort(conversation.effort)
+    }
+  }
+
+  private async openSaved(id: string) {
+    this.hideHistory()
+    if(id === this.conversation.id) return
+    const sequence = ++this.loadSequence
+    const conversation = this.live.get(id) ?? await this.conversations.get(id).catch(() => undefined)
+    if(sequence !== this.loadSequence || !conversation) return
+    this.openConversation(conversation)
+    this.focusComposer()
+  }
+
+  /** Saves a conversation that has messages. Saving fails quietly into a notice: the chat goes on. */
+  private persist(conversation: AIConversation, touch = true) {
+    if(!conversation.messages.length) return
+    if(touch) conversation.updatedAt = Date.now()
+    void this.conversations.save(conversation).catch(() => {
+      if(conversation === this.conversation) this.notice = t("This conversation could not be saved in this browser.")
+    })
+  }
+
+  private handleConversationsChange = (event: Event) => {
+    const {ids, remote, cleared} = (event as CustomEvent<AIConversationChange>).detail
+    if(this.historyOpen) void this.refreshHistory()
+    if(cleared) {
+      // All chats were deleted: the open one and those still answering go too.
+      for(const controller of this.streams.values()) controller.abort()
+      this.live.clear()
+      this.openConversation(this.blankConversation())
+      this.revokeUnusedImages()
+      return
+    }
+    if(!remote) return
+    // Another tab changed the open conversation: show its version unless this tab is answering in it.
+    const id = this.conversation.id
+    if((ids === "all" || ids.includes(id)) && !this.streams.has(id)) void this.reloadOpenConversation()
+  }
+
+  private async reloadOpenConversation() {
+    const id = this.conversation.id, sequence = ++this.loadSequence
+    const conversation = await this.conversations.get(id).catch(() => undefined)
+    if(sequence !== this.loadSequence || this.conversation.id !== id) return
+    if(conversation) {
+      this.live.set(id, conversation)
+      this.conversation = conversation
+    }
+    // Deleted elsewhere: what is on screen stays until the user moves on, but is no longer saved.
+  }
+
+  private handleRelink = (event: Event) => {
+    const {from, to} = (event as CustomEvent<{from: string, to: string}>).detail
+    for(const conversation of this.live.values()) if(conversation.documentKey === from) conversation.documentKey = to
+  }
+
+  private handleRemoteStreaming = () => this.requestUpdate()
+
+  private newChat = () => {
+    if(!this.messages.length) return this.focusComposer()
+    this.openConversation(this.blankConversation())
+    this.revokeUnusedImages()
+    this.focusComposer()
+  }
+
+  /** Releases image previews no open conversation or draft shows. */
+  private revokeUnusedImages() {
+    const shown = new Set([
+      ...this.attachments.map(attachment => attachment.id),
+      ...[...this.live.values()].flatMap(conversation => conversation.messages.flatMap(message =>
+        message.role === "user" ? message.attachments.map(attachment => attachment.id) : [])),
+    ])
+    for(const [id, url] of this.attachmentURLs) if(!shown.has(id)) {
+      URL.revokeObjectURL(url)
+      this.attachmentURLs.delete(id)
+    }
+  }
+
+  // History
+
+  private async refreshHistory() {
+    this.history = await this.conversations.list().catch(() => [])
+  }
+
+  private toggleHistory = async () => {
+    if(this.historyOpen) return this.hideHistory()
+    this.historyQuery = ""
+    this.renamingId = this.deletingId = ""
+    await this.refreshHistory()
+    this.historyOpen = true
+    await this.updateComplete
+    const popover = this.renderRoot.querySelector<HTMLElement>(".history")
+    const anchor = this.renderRoot.querySelector<HTMLElement>(".header")
+    if(!popover || !anchor) return
+    try { popover.showPopover() }
+    catch { return }
+    const panel = this.getBoundingClientRect(), header = anchor.getBoundingClientRect()
+    popover.style.left = `${panel.left + 8}px`
+    popover.style.top = `${header.bottom + 4}px`
+    popover.style.width = `${Math.max(240, panel.width - 16)}px`
+    popover.querySelector<HTMLInputElement>(".history-search input")?.focus()
+  }
+
+  private hideHistory() {
+    const popover = this.renderRoot.querySelector<HTMLElement>(".history")
+    try { if(popover?.matches(":popover-open")) popover.hidePopover() }
+    catch { /* Already closed. */ }
+    this.historyOpen = false
+  }
+
+  private handleHistoryToggle = (event: Event) => {
+    this.historyOpen = (event as ToggleEvent).newState === "open"
+    if(!this.historyOpen) this.renamingId = this.deletingId = ""
+  }
+
+  private startRename(summary: AIConversationSummary) {
+    this.deletingId = ""
+    this.renamingId = summary.id
+    this.renameText = summary.title
+    void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLInputElement>(".history-row input")?.select())
+  }
+
+  private async commitRename() {
+    const id = this.renamingId, title = this.renameText.trim()
+    this.renamingId = ""
+    if(!id || !title) return
+    const conversation = this.live.get(id) ?? await this.conversations.get(id).catch(() => undefined)
+    if(!conversation) return
+    conversation.title = title
+    // A new name does not move the conversation to the top of the history.
+    this.persist(conversation, false)
+    if(conversation === this.conversation) this.requestUpdate()
+  }
+
+  private async deleteConversation(id: string) {
+    this.deletingId = ""
+    this.streams.get(id)?.abort()
+    this.live.delete(id)
+    await this.conversations.delete(id).catch(() => undefined)
+    if(id === this.conversation.id) this.openConversation(this.blankConversation())
+    this.revokeUnusedImages()
   }
 
   /** Focuses the message box, as when the sidebar opens. */
@@ -320,9 +602,8 @@ export class AIChatPanel extends LitElement {
     return provider && this.model ? aiModelInfo(provider.preset, this.model) : undefined
   }
 
-  private applyEffort() {
+  private applyEffort(preferred: AIEffort | undefined = readStored().efforts?.[`${this.providerId}/${this.model}`]) {
     const info = this.modelInfo
-    const preferred = readStored().efforts?.[`${this.providerId}/${this.model}`]
     this.effort = info ? resolveAIModelEffort(info, isAIEffort(preferred) ? preferred : undefined) ?? "" : ""
   }
 
@@ -464,132 +745,184 @@ export class AIChatPanel extends LitElement {
   }
 
   private stop() {
-    this.abort?.abort()
-  }
-
-  private newChat = () => {
-    this.stop()
-    this.messages = []
-    this.renderers.clear()
-    this.expanded = new Set()
-    this.notice = ""
-    for(const [id, url] of this.attachmentURLs) {
-      if(!this.attachments.some(attachment => attachment.id === id)) {
-        URL.revokeObjectURL(url)
-        this.attachmentURLs.delete(id)
-      }
-    }
-    this.focusComposer()
+    this.streams.get(this.conversation.id)?.abort()
   }
 
   private async send() {
+    const conversation = this.conversation
     const text = this.draft.trim()
     const user: UserMessage = {id: uid(), role: "user", text, attachments: this.attachments}
-    this.messages = [...this.messages, user]
+    // A chat begun before the document was known belongs to it.
+    if(!conversation.messages.length) conversation.documentKey = this.documentKey
+    const first = !conversation.messages.length
+    if(first) conversation.title = conversationTitle(text, this.attachments[0]?.name ?? t("New chat"))
+    conversation.messages.push(user)
+    if(first) void this.nameConversation(conversation, user)
     this.draft = ""
     this.attachments = []
     this.notice = ""
     this.stickToBottom = true
-    await this.respond()
+    await this.respond(conversation)
   }
 
-  private retry(message: AssistantMessage) {
-    this.messages = this.messages.filter(candidate => candidate !== message)
-    void this.respond()
+  /** Answers the last question again, replacing the answer after it. */
+  private regenerate(message: AssistantMessage) {
+    const conversation = this.conversation
+    if(this.busy || conversation.messages.at(-1) !== message) return
+    conversation.messages.pop()
+    this.stickToBottom = true
+    void this.respond(conversation)
+  }
+
+  private async copy(message: AssistantMessage) {
+    try {
+      await navigator.clipboard.writeText(message.text)
+      this.copiedId = message.id
+      setTimeout(() => { if(this.copiedId === message.id) this.copiedId = "" }, 1500)
+    }
+    catch {
+      this.notice = t("The answer could not be copied.")
+    }
+  }
+
+  /** Gives a new chat a short title from a cheap model (aiTitleModel), in place of its first line.
+   * Keeps the first line when naming fails, and a name the user gave in the meantime. */
+  private async nameConversation(conversation: AIConversation, question: UserMessage) {
+    const provider = this.provider
+    if(!provider || !this.model) return
+    const placeholder = conversation.title
+    const {model, effort} = aiTitleModel(provider, this.model)
+    let title = ""
+    try {
+      title = await generateAIChatTitle({
+        provider, model, effort,
+        apiKey: this.store.keyFor(provider) || undefined,
+        fetch: this.store.fetchFor(provider),
+        question: question.text,
+        attachmentNames: question.attachments.map(attachment => attachment.name),
+        signal: AbortSignal.timeout(30_000),
+      })
+    }
+    catch { return }
+    if(!title || conversation.title !== placeholder || conversation.messages[0]?.id !== question.id) return
+    // A chat deleted meanwhile stays deleted.
+    if(!this.live.has(conversation.id) && !await this.conversations.get(conversation.id).catch(() => undefined)) return
+    conversation.title = title
+    this.persist(conversation, false)
+    this.requestUpdate()
   }
 
   /** Conversation turns for the provider; answers that failed or carry nothing are left out. */
-  private turns(): AIChatTurn[] {
-    return this.messages.flatMap((message): AIChatTurn[] => {
+  private turns(messages: readonly ChatMessage[], replay = true): AIChatTurn[] {
+    return messages.flatMap((message): AIChatTurn[] => {
       if(message.role === "user") return [{role: "user", text: message.text, attachments: message.attachments}]
       if(message.status === "error" || !message.text && !message.native) return []
       // A stopped answer goes back as plain text: its reasoning is incomplete.
-      return [{role: "assistant", text: message.text, ...message.status === "done" && message.native ? {native: message.native} : {}}]
+      return [{role: "assistant", text: message.text, ...replay && message.status === "done" && message.native ? {native: message.native} : {}}]
     })
   }
 
-  private async respond() {
+  private async respond(conversation: AIConversation) {
     const provider = this.provider
-    if(!provider || !this.model) return
+    if(!provider || !this.model || this.streams.has(conversation.id)) return
     const info = this.modelInfo
+    const model = this.model, effort = this.effort || undefined
+    const history = conversation.messages.slice()
     const assistant: AssistantMessage = {
-      id: uid(), role: "assistant", providerId: provider.id, model: this.model, text: "", reasoning: [],
+      id: uid(), role: "assistant", providerId: provider.id, model, text: "", reasoning: [],
       reasoningDisplay: null, status: "waiting",
     }
-    this.messages = [...this.messages, assistant]
+    Object.assign(conversation, {providerId: provider.id, model, effort})
+    conversation.messages.push(assistant)
+    this.live.set(conversation.id, conversation)
+    this.revision++
     const controller = new AbortController()
-    this.abort = controller
-    this.busy = true
-    const effort = this.effort || undefined
-    const update = (changes: Partial<AssistantMessage>) => {
-      Object.assign(assistant, changes)
-      this.scheduleRender()
-    }
+    this.streams.set(conversation.id, controller)
+    this.persist(conversation)
+    this.conversations.announceStreaming(conversation.id, true)
+    let savedAt = Date.now()
     const endThinking = () => {
       if(assistant.thinkingStarted && !assistant.thinkingEnded) assistant.thinkingEnded = Date.now()
     }
+    const attempt = (replay: boolean) => streamAIChat({
+      provider,
+      apiKey: this.store.keyFor(provider) || undefined,
+      fetch: this.store.fetchFor(provider),
+      model,
+      effort,
+      system: aiChatSystemPrompt(provider),
+      turns: this.turns(history, replay),
+      signal: controller.signal,
+      onEvent: event => {
+        switch(event.type) {
+          case "thinking":
+            if(!assistant.thinkingStarted) assistant.thinkingStarted = Date.now()
+            assistant.reasoningDisplay ??= info?.reasoning === "raw" ? "raw" : "hidden"
+            if(assistant.status === "waiting") assistant.status = "thinking"
+            break
+          case "reasoning-section":
+            if(assistant.reasoning.at(-1)?.trim() !== "") assistant.reasoning.push("")
+            break
+          case "reasoning":
+            if(!assistant.thinkingStarted) assistant.thinkingStarted = Date.now()
+            // Summaries win: some providers send both kinds.
+            if(assistant.reasoningDisplay !== "summary") assistant.reasoningDisplay = event.display
+            if(!assistant.reasoning.length) assistant.reasoning.push("")
+            assistant.reasoning[assistant.reasoning.length - 1] += event.delta
+            if(assistant.status === "waiting") assistant.status = "thinking"
+            break
+          case "text":
+            endThinking()
+            assistant.text += event.delta
+            assistant.status = "writing"
+            break
+        }
+        if(Date.now() - savedAt > STREAM_SAVE_INTERVAL_MS) {
+          savedAt = Date.now()
+          this.persist(conversation)
+          this.conversations.announceStreaming(conversation.id, true)
+        }
+        this.scheduleRender(conversation)
+      },
+    })
     try {
-      const result = await streamAIChat({
-        provider,
-        apiKey: this.store.keyFor(provider) || undefined,
-        fetch: this.store.fetchFor(provider),
-        model: this.model,
-        effort,
-        system: aiChatSystemPrompt(provider),
-        turns: this.turns(),
-        signal: controller.signal,
-        onEvent: event => {
-          switch(event.type) {
-            case "thinking":
-              if(!assistant.thinkingStarted) assistant.thinkingStarted = Date.now()
-              assistant.reasoningDisplay ??= info?.reasoning === "raw" ? "raw" : "hidden"
-              if(assistant.status === "waiting") assistant.status = "thinking"
-              break
-            case "reasoning-section":
-              if(assistant.reasoning.at(-1)?.trim() !== "") assistant.reasoning.push("")
-              break
-            case "reasoning":
-              if(!assistant.thinkingStarted) assistant.thinkingStarted = Date.now()
-              // Summaries win: some providers send both kinds.
-              if(assistant.reasoningDisplay !== "summary") assistant.reasoningDisplay = event.display
-              if(!assistant.reasoning.length) assistant.reasoning.push("")
-              assistant.reasoning[assistant.reasoning.length - 1] += event.delta
-              if(assistant.status === "waiting") assistant.status = "thinking"
-              break
-            case "text":
-              endThinking()
-              assistant.text += event.delta
-              assistant.status = "writing"
-              break
-          }
-          this.scheduleRender()
-        },
-      })
+      let result
+      try { result = await attempt(true) }
+      catch(error) {
+        // Replayed reasoning can stop being valid, for example after the key changed: send the
+        // conversation again as plain text before anything of this answer arrived.
+        const replayed = history.some(message => message.role === "assistant" && message.native)
+        if(!(error instanceof AIProviderError && error.status === 400 && replayed && !assistant.text && !controller.signal.aborted)) throw error
+        Object.assign(assistant, {reasoning: [], reasoningDisplay: null, thinkingStarted: undefined, thinkingEnded: undefined, status: "waiting"})
+        result = await attempt(false)
+      }
       endThinking()
-      update({
+      Object.assign(assistant, {
         status: "done",
         stopReason: result.stopReason,
-        native: result.native === undefined ? undefined : {protocol: aiProtocol(provider), providerId: provider.id, model: assistant.model, data: result.native},
+        native: result.native === undefined ? undefined : {protocol: aiProtocol(provider), providerId: provider.id, model, data: result.native},
       })
     }
     catch(error) {
       endThinking()
-      if(controller.signal.aborted) update({status: "stopped"})
-      else update({status: "error", error: error instanceof Error ? error.message : String(error)})
+      if(controller.signal.aborted) assistant.status = "stopped"
+      else Object.assign(assistant, {status: "error", error: error instanceof Error ? error.message : String(error)})
     }
     finally {
-      if(this.abort === controller) this.abort = null
-      this.busy = false
-      this.messages = [...this.messages]
+      this.streams.delete(conversation.id)
+      this.conversations.announceStreaming(conversation.id, false)
+      this.persist(conversation)
+      if(conversation !== this.conversation) this.live.delete(conversation.id)
+      this.revision++
     }
   }
 
-  /** Streamed pieces arrive faster than frames; render at most once per frame. */
-  private scheduleRender() {
-    if(this.frame) return
+  /** Streamed pieces arrive faster than frames; render at most once per frame, and only the open conversation. */
+  private scheduleRender(conversation: AIConversation) {
+    if(this.frame || conversation !== this.conversation) return
     this.frame = requestAnimationFrame(() => {
       this.frame = 0
-      this.messages = [...this.messages]
+      this.revision++
     })
   }
 
@@ -599,7 +932,7 @@ export class AIChatPanel extends LitElement {
   }
 
   protected updated(changed: Map<string, unknown>) {
-    if(changed.has("messages") && this.stickToBottom) {
+    if((changed.has("revision") || changed.has("conversation")) && this.stickToBottom) {
       const scroller = this.renderRoot.querySelector<HTMLElement>(".messages")
       if(scroller) scroller.scrollTop = scroller.scrollHeight
     }
@@ -643,8 +976,20 @@ export class AIChatPanel extends LitElement {
     return renderer.render(source, streaming)
   }
 
+  /** An object URL for an image attachment, made when it is first shown. */
+  private imageURL(attachment: AIChatAttachment) {
+    if(attachment.kind !== "image" || !attachment.data) return undefined
+    let url = this.attachmentURLs.get(attachment.id)
+    if(!url) {
+      try { url = URL.createObjectURL(attachmentBlob(attachment)) }
+      catch { return undefined }
+      this.attachmentURLs.set(attachment.id, url)
+    }
+    return url
+  }
+
   private renderAttachmentPreview(attachment: AIChatAttachment) {
-    const url = this.attachmentURLs.get(attachment.id)
+    const url = this.imageURL(attachment)
     return attachment.kind === "image" && url
       ? html`<img src=${url} alt=${attachment.name}>`
       : html`<span class="file-icon">${icon(attachment.kind === "pdf" ? pdfIcon : fileTextIcon)}</span>`
@@ -652,24 +997,76 @@ export class AIChatPanel extends LitElement {
 
   private renderMessage(message: ChatMessage) {
     if(message.role === "user") return html`<div class="user">
-      ${message.attachments.length ? html`<div class="user-attachments">${message.attachments.map(attachment => attachment.kind === "image" && this.attachmentURLs.has(attachment.id)
+      ${message.attachments.length ? html`<div class="user-attachments">${message.attachments.map(attachment => attachment.kind === "image" && this.imageURL(attachment)
         ? this.renderAttachmentPreview(attachment)
         : html`<span class="chip">${this.renderAttachmentPreview(attachment)}<span class="chip-text"><span class="chip-name">${attachment.name}</span><span class="chip-size">${formatBytes(attachment.size)}</span></span></span>`)}</div>` : nothing}
       ${message.text ? html`<div class="bubble">${message.text}</div>` : nothing}
     </div>`
     const streaming = message.status === "writing" || message.status === "thinking"
     const latest = this.messages.at(-1) === message
-    return html`<div class="assistant">
+    const finished = message.status === "done" || message.status === "stopped"
+    return html`<div class=${classMap({assistant: true, latest})}>
       ${this.renderReasoning(message)}
       ${message.status === "waiting" ? html`<div class="waiting" role="status" aria-label=${t("Waiting for the answer")}><span></span><span></span><span></span></div>` : nothing}
       ${message.text ? html`<div class="markdown" aria-busy=${streaming}>${unsafeHTML(this.markdown(message.id, message.text, streaming))}</div>` : nothing}
       ${message.status === "error" ? html`<div class="error" role="alert">${icon(alertIcon)}<span class="error-text">${message.error}</span>
-        ${latest && !this.busy ? html`<button type="button" @click=${() => this.retry(message)}>${t("Retry")}</button>` : nothing}</div>` : nothing}
-      ${message.status === "stopped" ? html`<div class="stop-note">${t("Stopped")}${latest && !this.busy ? html` · <button class="retry" type="button" @click=${() => this.retry(message)}>${icon(retryIcon)}${t("Retry")}</button>` : nothing}</div>` : nothing}
+        ${latest && !this.busy ? html`<button type="button" @click=${() => this.regenerate(message)}>${t("Retry")}</button>` : nothing}</div>` : nothing}
+      ${message.status === "stopped" ? html`<div class="stop-note">${t("Stopped")}</div>` : nothing}
       ${message.status === "done" && message.stopReason ? html`<div class="stop-note">${
         /length|max_tokens|max_output_tokens/.test(message.stopReason) ? t("The answer reached the model's length limit.")
         : /refusal|safety|blocked|content_filter/.test(message.stopReason) ? t("The model declined to answer.")
         : `${t("The answer ended early")} (${message.stopReason}).`}</div>` : nothing}
+      ${message.status === "error" ? nothing : html`<div class="actions">${finished ? html`
+        ${message.text ? html`<button type="button" title=${this.copiedId === message.id ? t("Copied") : t("Copy")} aria-label=${t("Copy answer")}
+          @click=${() => this.copy(message)}>${icon(this.copiedId === message.id ? checkIcon : copyIcon)}</button>` : nothing}
+        ${latest && !this.busy ? html`<button type="button" title=${t("Regenerate")} aria-label=${t("Regenerate answer")}
+          @click=${() => this.regenerate(message)}>${icon(retryIcon)}</button>` : nothing}` : nothing}
+      </div>`}
+    </div>`
+  }
+
+  private renderHistory() {
+    const query = this.historyQuery.trim().toLowerCase()
+    const items = this.history.filter(summary => summary.documentKey === this.documentKey
+      && (!query || summary.title.toLowerCase().includes(query)))
+    return html`<div class="history" popover="auto" @toggle=${this.handleHistoryToggle} aria-label=${t("Chat history")}>
+      <div class="history-tools">
+        <label class="history-search">${icon(searchIcon)}<input type="search" placeholder=${t("Search chats")} aria-label=${t("Search chats")}
+          .value=${this.historyQuery} @input=${(event: Event) => { this.historyQuery = (event.target as HTMLInputElement).value }}></label>
+      </div>
+      <div class="history-list">
+        ${items.length ? items.map(summary => this.renderHistoryRow(summary))
+          : html`<div class="history-empty">${query ? t("No chats match your search.") : this.conversations.saves ? t("No chats yet.") : t("No chats in this session yet.")}</div>`}
+      </div>
+    </div>`
+  }
+
+  private renderHistoryRow(summary: AIConversationSummary) {
+    const current = summary.id === this.conversation.id
+    if(this.renamingId === summary.id) return html`<div class="history-row" aria-current=${current}>
+      <input .value=${this.renameText} aria-label=${t("Chat name")}
+        @input=${(event: Event) => { this.renameText = (event.target as HTMLInputElement).value }}
+        @keydown=${(event: KeyboardEvent) => {
+          if(event.key === "Enter") { event.preventDefault(); void this.commitRename() }
+          else if(event.key === "Escape") { event.preventDefault(); event.stopPropagation(); this.renamingId = "" }
+        }}
+        @blur=${() => void this.commitRename()}>
+    </div>`
+    if(this.deletingId === summary.id) return html`<div class="history-row" aria-current=${current}>
+      <div class="history-confirm"><span>${t("Delete this chat?")}</span>
+        <button type="button" @click=${() => { this.deletingId = "" }}>${t("Cancel")}</button>
+        <button class="danger" type="button" @click=${() => void this.deleteConversation(summary.id)}>${t("Delete")}</button>
+      </div>
+    </div>`
+    return html`<div class="history-row" aria-current=${current}>
+      <button class="history-open" type="button" title=${summary.title} @click=${() => void this.openSaved(summary.id)}>
+        <span class="history-title">${summary.title || t("New chat")}</span>
+        ${this.streams.has(summary.id) ? html`<span class="spinner" aria-label=${t("Answering")}></span>` : nothing}
+      </button>
+      <span class="history-actions">
+        <button type="button" title=${t("Rename")} aria-label=${t("Rename chat")} @click=${() => this.startRename(summary)}>${icon(pencilIcon)}</button>
+        <button class="danger" type="button" title=${t("Delete")} aria-label=${t("Delete chat")} @click=${() => { this.renamingId = ""; this.deletingId = summary.id }}>${icon(trashIcon)}</button>
+      </span>
     </div>`
   }
 
@@ -688,22 +1085,32 @@ export class AIChatPanel extends LitElement {
   }
 
   render() {
+    const elsewhere = !this.streams.has(this.conversation.id) && this.conversations.streamingElsewhere(this.conversation.id)
     const unsupported = this.unsupportedAttachments
     const modelName = this.modelInfo?.name ?? t("This model")
     const notice = unsupported.length
       ? `${modelName} ${unsupported.some(attachment => attachment.kind === "pdf") ? t("cannot read PDFs") : t("cannot read images")}. ${t("Remove the attachment or choose another model.")}`
+      : elsewhere ? t("Another WebWriter tab is answering in this chat.")
       : this.notice
     return html`
+      <div class="header">
+        <button class="history-button" type="button" aria-haspopup="dialog" aria-expanded=${this.historyOpen}
+          title=${t("Chat history")} @click=${this.toggleHistory}>
+          <span class="history-title">${this.conversation.title || t("New chat")}</span>
+          <span class="chevron">${icon(chevronDown)}</span>
+        </button>
+        <span class="header-spacer"></span>
+        <button class="new-chat" type="button" ?disabled=${!this.messages.length} @click=${this.newChat}>${icon(newChatIcon)}${t("New chat")}</button>
+      </div>
+      ${this.renderHistory()}
       <div class="messages" @scroll=${this.handleScroll} role="log" aria-live="polite" aria-label=${t("AI chat")}>
         ${this.messages.length ? html`<div class="thread">${repeat(this.messages, message => message.id, message => this.renderMessage(message))}</div>`
           : this.renderEmpty()}
       </div>
-      ${this.messages.length ? html`<button class="new-chat" type="button" title=${t("New chat")} aria-label=${t("New chat")}
-        @click=${this.newChat}>${icon(newChatIcon)}</button>` : nothing}
       <div class="composer-area">
         ${notice ? html`<div class="notice" role="status">${icon(alertIcon)}<span>${notice}</span>
           ${unsupported.length ? nothing : html`<button type="button" aria-label=${t("Dismiss")} @click=${() => { this.notice = "" }}>${icon(xIcon)}</button>`}</div>` : nothing}
-        <form @submit=${this.handleSubmit}>
+        <form data-ai-picker-anchor @submit=${this.handleSubmit}>
           ${this.attachments.length ? html`<div class="chips">${this.attachments.map(attachment => html`
             <span class=${classMap({chip: true, unsupported: !this.accepts(attachment.kind)})} title=${attachment.name}>
               ${this.renderAttachmentPreview(attachment)}
@@ -721,7 +1128,7 @@ export class AIChatPanel extends LitElement {
             <ai-model-picker .providers=${this.providers} .providerId=${this.providerId} .model=${this.model} .effort=${this.effort}
               @ai-model-change=${this.handleModelChange} @ai-effort-change=${this.handleEffortChange}></ai-model-picker>
             <span class="bar-spacer"></span>
-            ${this.busy
+            ${this.streams.has(this.conversation.id)
               ? html`<button class="send stop" type="submit" title=${t("Stop")} aria-label=${t("Stop")}>${icon(stopIcon)}</button>`
               : html`<button class="send" type="submit" title=${t("Send")} aria-label=${t("Send")} ?disabled=${!this.canSend}>${icon(arrowUpIcon)}</button>`}
           </div>

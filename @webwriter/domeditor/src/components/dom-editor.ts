@@ -1,5 +1,6 @@
 /// <reference lib="dom.asynciterable" />
 
+import {sharedAIConversationStore} from "../ai-conversations"
 import type {DistributionSelection} from "../features/distribution"
 import * as Y from "yjs"
 import {EditorDocumentReplica, isEditorDocumentUpdate} from "../editor-document-sync"
@@ -391,6 +392,9 @@ export type EmbeddedAIService = {
   token: () => Promise<{accessToken: string, expiresAt?: number}>
 }
 
+/** A key for an unsaved document's AI chats, until it gets its ID. */
+const aiDraftDocumentKey = () => `draft:${globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36)}`
+
 /** The iframe-backed editor element. The iframe gets its own document and
  * runs the editor module there, keeping editor styles, selection and DOM
  * mutations isolated from the host document. */
@@ -406,6 +410,7 @@ export class DomEditor extends LitElement {
     previewLocked: {type: Boolean, attribute: "preview-locked"},
     aiService: {attribute: false},
     embeddedAIClient: {attribute: false, state: true},
+    aiDocumentKey: {attribute: false, state: true},
     selectionPath: {attribute: false, state: true},
     unavailableInsertions: {state: true},
     documentRootHovered: {state: true},
@@ -768,6 +773,8 @@ export class DomEditor extends LitElement {
   aiService: EmbeddedAIService | null = null
   /** Embedded: the connection to `aiService`, for the AI providers only. */
   private embeddedAIClient: BackendClient | null = null
+  /** Links AI chats to the open document: its settings ID, or a temporary key until it is first saved. */
+  private aiDocumentKey = aiDraftDocumentKey()
   private embeddedAISequence = 0
   private embeddedAIRenewal: ReturnType<typeof setTimeout> | undefined
   /** Embedded: the first editor frame waits for the host's document. */
@@ -4376,6 +4383,11 @@ export class DomEditor extends LitElement {
 
   private saveDocumentSettingsAs(id: string | null) {
     this.documentSettingsId = id
+    // The document's chats follow it to the ID it is saved under.
+    if(id && id !== this.aiDocumentKey) {
+      void sharedAIConversationStore.relink(this.aiDocumentKey, id).catch(() => undefined)
+      this.aiDocumentKey = id
+    }
     persistDocumentSettings(id, this.documentSettings)
   }
 
@@ -4421,6 +4433,7 @@ export class DomEditor extends LitElement {
     }
     this.documentHead = emptyDocumentHeadState()
     this.documentSettingsId = settingsId
+    this.aiDocumentKey = settingsId ?? aiDraftDocumentKey()
     if(isNewDocument) this.accessibilityReviewEnabled = false
     else if(accessibilityReviewEnabled !== undefined) this.accessibilityReviewEnabled = accessibilityReviewEnabled
     else if(settingsId) this.accessibilityReviewEnabled = true
@@ -9998,6 +10011,7 @@ export class DomEditor extends LitElement {
         .htmlPending=${this.htmlPending}
         .table=${this.tableSelection}
         .aiSidebar=${!this.breadcrumbVisible && this.aiToolboxOpen}
+        .aiDocumentKey=${this.aiDocumentKey}
         ?hidden=${!this.previewActive && ((!this.breadcrumbVisible && !this.aiToolboxOpen && !this.documentRecoveryNoticeOpen) || this.liveSessionActive)}
         @toolbox-change=${this.handleToolboxChange}
         @ai-settings-request=${this.openAISettings}

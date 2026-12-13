@@ -84,6 +84,7 @@ export class DomEditorToolbox extends EditingControls {
     feedbackError: {state: true},
     disableAI: {type: Boolean, attribute: "disable-ai", reflect: true},
     aiSidebar: {type: Boolean, attribute: "ai-sidebar", reflect: true},
+    aiDocumentKey: {attribute: false},
     showStyleToolbox: {type: Boolean, attribute: "show-style-toolbox", reflect: true},
     activeTool: {type: String, attribute: "active-tool", reflect: true},
     collapsed: {type: Boolean, reflect: true},
@@ -131,6 +132,8 @@ export class DomEditorToolbox extends EditingControls {
 
   disableAI = false
   aiSidebar = false
+  /** The open document's key for its AI chats (ai-chat-panel.ts). */
+  aiDocumentKey = ""
   /** Keeps the chat (and a streaming answer) alive while another tool is shown. */
   private aiChatStarted = false
 
@@ -2103,7 +2106,7 @@ export class DomEditorToolbox extends EditingControls {
             ${this.activeTool === "Edit" && !this.documentSelected && !popupPartSelected ? this.renderWidgetSharing() : ""}
             ${this.activeTool && this.activeTool !== "AI" && this.activeTool !== "Review" && this.activeTool !== "Distribute" ? this.renderDrawers() : ""}
             ${this.activeTool === "Edit" && !this.documentSelected ? this.renderShapeDrawer() : ""}
-            <div class="ai-toolbox-content" ?hidden=${this.activeTool !== "AI"}>${this.activeTool === "AI" || this.aiChatStarted ? html`<ai-chat-panel></ai-chat-panel>` : ""}</div>
+            <div class="ai-toolbox-content" ?hidden=${this.activeTool !== "AI"}>${this.activeTool === "AI" || this.aiChatStarted ? html`<ai-chat-panel .documentKey=${this.aiDocumentKey}></ai-chat-panel>` : ""}</div>
           </div>
           ${this.activeTool === "Review" ? this.renderReviewFooter() : ""}
         </aside>

@@ -164,8 +164,13 @@ export class AIModelPicker extends LitElement {
     catch { /* Already closed. */ }
   }
 
+  /** Opens beside the element marked data-ai-picker-anchor around the picker (the chat's message box),
+   * so the panel never covers it; else beside the picker's own button. */
   private position(panel: HTMLElement, trigger: HTMLElement) {
-    const anchor = trigger.getBoundingClientRect()
+    const box = this.closest<HTMLElement>("[data-ai-picker-anchor]")
+    const anchor = (box ?? trigger).getBoundingClientRect()
+    // Beside the message box, the panel takes its width, so their edges line up.
+    panel.style.width = box ? `${Math.min(Math.max(anchor.width, 288), innerWidth - 16)}px` : ""
     const width = panel.offsetWidth
     const height = panel.offsetHeight
     const left = Math.max(8, Math.min(anchor.left, innerWidth - width - 8))

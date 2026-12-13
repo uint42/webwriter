@@ -73,3 +73,22 @@ export async function listAIModels(provider: AIProviderConfig, apiKey?: string, 
   if(!models.length) throw new AIProviderError(`${provider.name} listed no models.`)
   return [...new Set(models)]
 }
+
+/** Names a chat after its first question, in a few words and the question's language. Resolves to
+ * an empty string when the model gives nothing usable. */
+export async function generateAIChatTitle(request: Omit<AIChatRequest, "system" | "turns" | "onEvent"> & {question: string, attachmentNames?: readonly string[]}) {
+  const {question, attachmentNames = [], ...rest} = request
+  const attached = attachmentNames.length ? `\n\n[Attached: ${attachmentNames.join(", ")}]` : ""
+  let text = ""
+  await streamAIChat({
+    ...rest,
+    system: "You name chats. Reply with only a short title of 2 to 6 words for a chat that starts with the user's message. "
+      + "Write it in the language of the message. No quotes, no Markdown, no final period. Do not answer the message.",
+    turns: [{role: "user", text: `${question.slice(0, 2000)}${attached}`, attachments: []}],
+    onEvent: event => { if(event.type === "text") text += event.delta },
+  })
+  return text.trim().split("\n")[0]
+    .replace(/^(?:title|titel)\s*:\s*/i, "")
+    .replace(/^[#*_"'“”„«»\s]+|[*_"'“”„«»\s.]+$/g, "")
+    .slice(0, 80)
+}

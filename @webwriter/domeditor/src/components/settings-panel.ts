@@ -1,5 +1,6 @@
 import {normalizeURLInput} from "../url-input.js"
 import {LitElement, css, html} from "lit"
+import {sharedAIConversationStore} from "../ai-conversations"
 import {repeat} from "lit/directives/repeat.js"
 import {keyed} from "lit/directives/keyed.js"
 import {
@@ -46,6 +47,8 @@ export type SettingsTab = "Editor" | "AI" | "Cloud" | "Commands"
 export class SettingsPanel extends LitElement {
   private readonly locale = new SiteLanguageController(this)
   static properties = {
+    aiHistoryConfirm: {state: true},
+    aiHistoryNotice: {state: true},
     settings: {attribute: false},
     tab: {attribute: false},
     recordingCommandId: {type: String, state: true},
@@ -247,6 +250,12 @@ export class SettingsPanel extends LitElement {
       outline: 2px solid #3977c7;
       outline-offset: 2px;
     }
+
+    .ai-history-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .7rem; }
+    .ai-history-actions span { font-size: .72rem; }
+    .cloud-button.danger { color: #8a2d22; border-color: #d9a29a; }
+    .cloud-button.danger:hover { background: #fdf3f2; border-color: #c97b70; }
+    .ai-history-notice { margin: .4rem 0 0; color: #687383; font-size: .64rem; }
 
     .checkbox-setting {
       display: grid;
@@ -854,6 +863,40 @@ export class SettingsPanel extends LitElement {
     `
   }
 
+  private aiHistoryConfirm = false
+  private aiHistoryNotice = ""
+
+  /** AI chats are saved by ai-conversations.ts, which keeps this choice itself. */
+  private renderAIHistorySettings() {
+    const store = sharedAIConversationStore
+    return html`<section class="setting-card" aria-label=${t("AI chat history")}>
+      <label class="checkbox-setting">
+        <input type="checkbox" .checked=${store.mode === "persistent"}
+          @change=${async (event: Event) => {
+            const save = (event.currentTarget as HTMLInputElement).checked
+            await store.setMode(save ? "persistent" : "session").catch(() => undefined)
+            this.aiHistoryNotice = save ? "" : t("Saved chats were deleted. Chats now last until you close this tab.")
+            this.requestUpdate()
+          }}
+        />
+        <span class="checkbox-label">${t("Save AI chats in this browser")}</span>
+        <span class="checkbox-description">${t("Chats are linked to the document they were started in and stay on this device. They are never saved in documents or shared.")}</span>
+      </label>
+      <div class="ai-history-actions">
+        ${this.aiHistoryConfirm ? html`
+          <span>${t("Delete all AI chats? This cannot be undone.")}</span>
+          <button class="cloud-button" type="button" @click=${() => { this.aiHistoryConfirm = false }}>${t("Cancel")}</button>
+          <button class="cloud-button danger" type="button" @click=${async () => {
+            this.aiHistoryConfirm = false
+            await store.clear().catch(() => undefined)
+            this.aiHistoryNotice = t("All AI chats were deleted.")
+          }}>${t("Delete all")}</button>`
+        : html`<button class="cloud-button danger" type="button" @click=${() => { this.aiHistoryConfirm = true; this.aiHistoryNotice = "" }}>${t("Delete all AI chats")}</button>`}
+      </div>
+      ${this.aiHistoryNotice ? html`<p class="ai-history-notice" role="status">${this.aiHistoryNotice}</p>` : ""}
+    </section>`
+  }
+
   render() {
     const sections = ["Document", "Editor", "Text", "Insert"] as const
     const elementSections = ["Table", "Graphic"] as const
@@ -990,6 +1033,7 @@ export class SettingsPanel extends LitElement {
             <span class="checkbox-description">${t("The AI can add up to three packages from the widget catalog for a change. Rejecting the change removes them again.")}</span>
           </label>
         </section>
+        ${this.renderAIHistorySettings()}
           <slot name="ai"></slot>
         </section>
         <section id="settings-cloud" role="tabpanel" aria-label=${t("Cloud")} class="settings-tab-panel" ?hidden=${this.tab !== "Cloud"}>

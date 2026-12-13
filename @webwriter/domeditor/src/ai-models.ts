@@ -213,6 +213,26 @@ export function aiModelInfo(preset: AIProviderPreset, id: string): AIModelInfo {
     ?? {id, name: aiModelDisplayName(id), lab: aiModelLab(id), input: {image: true}}
 }
 
+/** Cheap, quick models that name chats, with as little reasoning as each allows. Local servers and
+ * custom endpoints have none: they name chats with the chat's own model. */
+const titleModels: Partial<Record<AIProviderPreset, {model: string, effort?: AIEffort}>> = {
+  openai: {model: "gpt-6-luna", effort: "none"},
+  claude: {model: "claude-haiku-5-5", effort: "low"},
+  gemini: {model: "gemini-3.5-flash-lite", effort: "minimal"},
+  mistral: {model: "ministral-8b-2512"},
+  deepseek: {model: "deepseek-flash", effort: "none"},
+  xai: {model: "grok-4.3", effort: "none"},
+  openrouter: {model: "openai/gpt-6-luna", effort: "none"},
+}
+
+/** The model that names a chat on this provider: its title model when the account offers it, else
+ * the chat's own model at its lowest effort. */
+export function aiTitleModel(provider: Pick<AIProviderConfig, "preset" | "models">, chatModel: string): {model: string, effort?: AIEffort} {
+  const title = titleModels[provider.preset]
+  if(title && (!provider.models.length || provider.models.includes(title.model))) return title
+  return {model: chatModel, effort: aiModelInfo(provider.preset, chatModel).efforts?.[0]}
+}
+
 /** The effort to use for a model: the user's last choice when the model accepts it, else its default. */
 export function resolveAIModelEffort(model: AIModelInfo, preferred?: AIEffort): AIEffort | undefined {
   if(!model.efforts?.length) return undefined
