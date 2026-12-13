@@ -5,10 +5,12 @@ export {isWithinBaseURL} from "./url-input.js"
 /** `device` keeps the key in this browser's application-origin storage;
  * `memory` forgets it with the tab; `encrypted` needs a passphrase after reload. */
 export type AIKeyMode = "device" | "memory" | "encrypted"
-export type AIProviderAuth = "bearer" | "api-key" | "x-api-key" | "none"
-export type AIEffort = "low" | "medium" | "high"
+export type AIProviderAuth = "bearer" | "api-key" | "x-api-key" | "x-goog-api-key" | "none"
+/** Reasoning effort, from no reasoning to the most a provider offers. Each model accepts a subset (ai-models.ts). */
+export const AI_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const
+export type AIEffort = typeof AI_EFFORTS[number]
 export const DEFAULT_AI_EFFORT: AIEffort = "medium"
-const isAIEffort = (value: unknown): value is AIEffort => value === "low" || value === "medium" || value === "high"
+export const isAIEffort = (value: unknown): value is AIEffort => (AI_EFFORTS as readonly unknown[]).includes(value)
 export type AIProviderPreset = "openai" | "claude" | "gemini" | "mistral" | "deepseek" | "xai" | "openrouter" | "ollama" | "lm-studio" | "custom"
 
 export type AIProviderConfig = {
@@ -69,13 +71,12 @@ type AIProviderPresetDefinition = {
   keyUrl?: string
 }
 
-/** Every preset speaks the OpenAI chat-completions protocol and accepts
- * browser (CORS) requests, so the editor calls it directly with the user's key.
- * Models come from the provider's `/models` list, never from built-in defaults. */
+/** Every preset accepts browser (CORS) requests, so the editor calls it directly with the user's key.
+ * Each is spoken to in its native protocol where that is better than chat completions (ai-chat.ts). */
 export const AI_PROVIDER_PRESETS: Record<AIProviderPreset, AIProviderPresetDefinition> = {
   openai: {name: "OpenAI", baseUrl: "https://api.openai.com/v1", auth: "bearer", keyUrl: "https://platform.openai.com/api-keys"},
   claude: {name: "Claude", baseUrl: "https://api.anthropic.com/v1", auth: "x-api-key", keyUrl: "https://platform.claude.com/settings/keys"},
-  gemini: {name: "Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", auth: "bearer", keyUrl: "https://aistudio.google.com/apikey"},
+  gemini: {name: "Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", auth: "x-goog-api-key", keyUrl: "https://aistudio.google.com/apikey"},
   mistral: {name: "Mistral", baseUrl: "https://api.mistral.ai/v1", auth: "bearer", keyUrl: "https://console.mistral.ai/api-keys"},
   deepseek: {name: "DeepSeek", baseUrl: "https://api.deepseek.com", auth: "bearer", keyUrl: "https://platform.deepseek.com/api_keys"},
   xai: {name: "xAI", baseUrl: "https://api.x.ai/v1", auth: "bearer", keyUrl: "https://console.x.ai/"},
@@ -100,6 +101,8 @@ export function aiEndpointOrigin(baseUrl: string) {
   catch { return "" }
 }
 
+export const ANTHROPIC_VERSION = "2026-10-21"
+
 /** Headers a provider needs beyond authentication for direct browser requests. */
 export function aiProviderRequestHeaders(provider: Pick<AIProviderConfig, "baseUrl">): Record<string, string> {
   let hostname = ""
@@ -107,7 +110,7 @@ export function aiProviderRequestHeaders(provider: Pick<AIProviderConfig, "baseU
   catch { return {} }
   // Anthropic answers CORS preflights only when the caller opts in explicitly.
   return hostname === "api.anthropic.com"
-    ? {"anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true"}
+    ? {"anthropic-version": ANTHROPIC_VERSION, "anthropic-dangerous-direct-browser-access": "true"}
     : {}
 }
 
@@ -201,7 +204,7 @@ export const normalizeAIProvider = (value: AIProviderConfig): AIProviderConfig =
     name,
     preset: isAIProviderPreset(value.preset) ? value.preset : "custom",
     baseUrl,
-    auth: value.auth === "none" || value.auth === "api-key" || value.auth === "x-api-key"
+    auth: value.auth === "none" || value.auth === "api-key" || value.auth === "x-api-key" || value.auth === "x-goog-api-key"
       ? value.auth
       : "bearer",
     keyMode: keyMode(value.keyMode),
@@ -291,7 +294,7 @@ const storedProvider = (value: unknown): AIProviderConfig | null => {
       name: typeof value.name === "string" ? value.name : "",
       preset: typeof value.preset === "string" ? value.preset as AIProviderPreset : "custom",
       baseUrl: typeof value.baseUrl === "string" ? value.baseUrl : "",
-      auth: value.auth === "none" || value.auth === "api-key" || value.auth === "x-api-key"
+      auth: value.auth === "none" || value.auth === "api-key" || value.auth === "x-api-key" || value.auth === "x-goog-api-key"
         ? value.auth
         : "bearer",
       keyMode: keyMode(value.keyMode),
@@ -761,3 +764,6 @@ export class AIProviderStore extends EventTarget {
     return provider.managed === "backend" && this.managedProvider(provider.id) ? this.backend?.authorizedFetch : undefined
   }
 }
+
+/** The application window's one provider store, shared by settings and the AI chat. */
+export const sharedAIProviderStore = new AIProviderStore()

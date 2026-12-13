@@ -19,28 +19,10 @@ import {
   type AIProviderConfig,
   type AIProviderPreset,
 } from "../ai-provider"
-import {listAIModels} from "../ai-client"
+import {listAIModels} from "../ai-chat"
 import {ribbonIcon} from "../ribbon-icons"
-import {unsafeSVG} from "lit/directives/unsafe-svg.js"
-import openAILogo from "@tabler/icons/outline/brand-openai.svg?raw"
-import {siClaude, siDeepseek, siGooglegemini, siMistralai, siOllama, siOpenrouter} from "simple-icons"
+import {providerLogo} from "./ai-provider-logos"
 import {t, SiteLanguageController} from "../site-language"
-
-// Tabler has only OpenAI's mark; simple-icons (CC0) supplies the others.
-// Neither has xAI's mark, so xAI shares the generic AI icon with custom endpoints.
-// All logos draw in currentColor so they follow the button's text and states.
-const filledLogo = (path: string) => `<svg viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg"><path d="${path}"/></svg>`
-const providerLogos: Partial<Record<AIProviderPreset, string>> = {
-  openai: openAILogo.replace(/>\s+</g, "><").trim(),
-  claude: filledLogo(siClaude.path),
-  gemini: filledLogo(siGooglegemini.path),
-  mistral: filledLogo(siMistralai.path),
-  deepseek: filledLogo(siDeepseek.path),
-  openrouter: filledLogo(siOpenrouter.path),
-  ollama: filledLogo(siOllama.path),
-}
-const providerLogo = (preset: AIProviderPreset) => html`<span class="provider-icon" aria-hidden="true">${
-  providerLogos[preset] ? unsafeSVG(providerLogos[preset]) : ribbonIcon("AI")}</span>`
 
 const cloneProvider = (provider: AIProviderConfig): AIProviderConfig => ({
   ...provider,

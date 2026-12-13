@@ -2,12 +2,10 @@
 import {defaultCaptionEnumeration} from "./caption-enumeration"
 import {describe, expect, it} from "vitest"
 import {
-  aiEditReviewEvent,
   captureSnapshotTextNodeRuns,
   executeCompleteEvent,
   executeFailureEvent,
   initializeEditorMessage,
-  isAIEditReviewMessage,
   isExecuteResponse,
   isDocumentHeadStateChangeMessage,
   isHistoryStateChangeMessage,
@@ -200,24 +198,6 @@ describe("editor bridge message guards", () => {
       {...message, detail: {...message.detail, language: 4}},
       {...message, detail: {...message.detail, elements: [{...message.detail.elements[0], canMoveDown: "yes"}]}},
       {...message, detail: {...message.detail, elements: [{...message.detail.elements[0], attributes: [{name: "src", value: 4}]}]}},
-    ])
-  })
-
-  it("accepts only complete AI review decisions", () => {
-    expect(isAIEditReviewMessage({
-      type: aiEditReviewEvent,
-      detail: {editId: "edit-1", action: "accept"},
-    })).toBe(true)
-    expect(isAIEditReviewMessage({
-      type: aiEditReviewEvent,
-      detail: {editId: "edit-1", action: "reject"},
-    })).toBe(true)
-
-    expectAllRejected(isAIEditReviewMessage, [
-      null,
-      {type: aiEditReviewEvent},
-      {type: aiEditReviewEvent, detail: {editId: 1, action: "accept"}},
-      {type: aiEditReviewEvent, detail: {editId: "edit-1", action: "preview"}},
     ])
   })
 

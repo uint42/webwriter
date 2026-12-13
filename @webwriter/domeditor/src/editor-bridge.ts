@@ -50,7 +50,6 @@ export function supportsTouchKeyboard(view: Window) {
 export const initializeEditorMessage = "initialize-editor"
 export const loadWidgetsMessage = "load-widgets"
 export const editorFrameControlMessage = "editor-frame-control"
-export const aiEditReviewEvent = "dom-editor-ai-edit-review"
 export const textKeyboardRequestEvent = "editor-text-entry"
 export const shapeKeyboardInputEvent = "dom-editor-shape-keyboard-input"
 export const mathKeyboardTabEvent = "dom-editor-math-keyboard-tab"
@@ -274,26 +273,6 @@ export function replayHostPointer(detail: Partial<HostPointerDetail>, doc: Docum
     shiftKey: detail.shiftKey === true, metaKey: detail.metaKey === true,
   })
   return !target.dispatchEvent(event)
-}
-
-export type AIEditReviewAction = "accept" | "reject"
-
-export type AIEditReviewMessage = {
-  type: typeof aiEditReviewEvent
-  detail: {
-    editId: string
-    action: AIEditReviewAction
-  }
-}
-
-export function isAIEditReviewMessage(value: unknown): value is AIEditReviewMessage {
-  if(!value || typeof value !== "object") return false
-  const message = value as Partial<AIEditReviewMessage>
-  return message.type === aiEditReviewEvent
-    && !!message.detail
-    && typeof message.detail === "object"
-    && typeof message.detail.editId === "string"
-    && (message.detail.action === "accept" || message.detail.action === "reject")
 }
 
 export type WidgetReference = {

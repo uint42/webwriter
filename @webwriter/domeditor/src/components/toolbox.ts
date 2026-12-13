@@ -13,7 +13,7 @@ import {ref} from "lit/directives/ref.js"
 import {live} from "lit/directives/live.js"
 import {unsafeSVG} from "lit/directives/unsafe-svg.js"
 import {repeat} from "lit/directives/repeat.js"
-import {aiChatStyles} from "./ai-chat.styles"
+import "./ai-chat-panel"
 import {proofreadingCardStyles, renderProofreadingCard} from "./proofreading-card"
 import {emptyDocumentHeadState, type DocumentHeadField, type DocumentHeadState} from "../document-head"
 import "./document-head-editor"
@@ -131,11 +131,12 @@ export class DomEditorToolbox extends EditingControls {
 
   disableAI = false
   aiSidebar = false
+  /** Keeps the chat (and a streaming answer) alive while another tool is shown. */
+  private aiChatStarted = false
 
   static styles = css`
     .distribution-drawer {--ribbon-drawer-icon-background: #f2f2f2;}
     .distribution-drawer[data-selected] {--ribbon-drawer-heading-color: var(--sl-color-primary-400, #38bdf8);}
-    ${aiChatStyles}
     ${proofreadingCardStyles}
     ${EditingControls.styles}
     .media-source {display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; width: 100%; min-width: 0; margin-bottom: .4rem; font: .68rem/1.2 system-ui, sans-serif;}
@@ -304,51 +305,14 @@ export class DomEditorToolbox extends EditingControls {
 
     :host([ai-sidebar]) {grid-template-rows: 30px minmax(0, 1fr)}
     :host([ai-sidebar]:not([collapsed])) .toolbox-tab:not([data-active]) {display: none}
+    :host([active-tool="AI"]) {width: clamp(300px, 30vw, 440px)}
     .ai-toolbox-content {flex: 1; min-height: 0; height: 100%; overflow: hidden}
-    .ai-toolbox-content .ai-chat-panel[data-open] {
-      display: flex; flex-direction: column; position: relative; inset: auto;
-      width: 100%; min-width: 0; max-width: none; height: 100%; max-height: none;
-      border: 0; border-radius: 0; box-shadow: none; background: #f2f2f2;
-      position-anchor: auto;
-    }
-    .ai-toolbox-content .ai-chat-brand-button {display: none}
-    .ai-toolbox-content .ai-chat-header {
-      position: static; flex: 0 0 auto; height: auto; padding: .5rem;
-      background: #f2f2f2;
-    }
-    .ai-toolbox-content .ai-chat-header-button-label {display: none}
-    .ai-toolbox-content .ai-chat-header-button {width: 2rem; padding: 0}
-    .ai-toolbox-content .ai-chat-switcher {padding-right: 1.75rem; background-position: right .5rem center}
-    .ai-toolbox-content .ai-chat-messages {
-      position: static; flex: 1 1 0; min-height: 0; padding: .65rem; background: #f2f2f2;
-    }
-    .ai-toolbox-content .ai-chat-message {max-width: 100%; overflow-wrap: anywhere}
-    .ai-toolbox-content .ai-chat-panel[data-open] .ai-chat-composer {
-      position: static; flex: 0 0 auto; height: 7rem; padding: 0;
-    }
-    .ai-toolbox-content .ai-chat-panel[data-open] form.ai-chat-composer[data-review] {height: auto; padding: .5rem;}
-    .ai-toolbox-content .ai-toolbox-review {justify-content: center; margin: 0;}
-    .ai-toolbox-content .ai-chat-panel[data-open] .ai-composer-surface {
-      border: 0; border-radius: 0;
-    }
-    .ai-toolbox-content .ai-chat-panel[data-open] .ai-composer-surface:focus-within {
-      box-shadow: inset 0 0 0 1px #3977c7;
-    }
     .ai-toolbox-content[hidden] {display: none}
-    :host([active-tool="AI"]) .toolbox-pane-content {overflow: hidden}
+    :host([active-tool="AI"]) .toolbox-pane-content {overflow: hidden; padding: 0}
 
     @media (max-height: 600px) {
       .ai-tab-label-prefix {display: none}
       :host([active-tool="AI"]:not([collapsed])) .toolbox-tab:not([data-active]) {display: none}
-      :host([active-tool="AI"]) .toolbox-pane,
-      :host([active-tool="AI"]) .toolbox-pane-content,
-      :host([active-tool="AI"]) .ai-toolbox-content,
-      :host([active-tool="AI"]) .ai-chat-panel[data-open] {overflow: visible}
-      :host([active-tool="AI"]) .ai-chat-header {position: absolute; z-index: 3; top: -30px; left: auto; right: 28px; height: 30px; gap: .15rem; padding: 0; border: 0; background: transparent}
-      :host([active-tool="AI"]) .ai-chat-header-button {width: 24px; height: 24px}
-      :host([active-tool="AI"]) .ai-chat-switcher {flex: 0 0 24px; width: 24px; height: 24px; padding: 0; color: transparent; background-position: center; background-size: .9rem; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M3 2.5h10v8H7l-4 3v-11Z' stroke='%23526b86' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E")}
-      :host([active-tool="AI"]) .ai-chat-switcher option {color: #2f3742}
-      :host([active-tool="AI"]) .ai-chat-panel[data-open] .ai-chat-composer {height: 5.5rem}
     }
 
     :host([hidden]) {
@@ -1779,6 +1743,15 @@ export class DomEditorToolbox extends EditingControls {
     this.dispatchEvent(new CustomEvent("document-layout-change", {detail: {mode}, bubbles: true, composed: true}))
   }
 
+  /** Opens Ask AI and puts the caret in its message box. */
+  async focusAIChat() {
+    this.selectTool("AI", true)
+    await this.updateComplete
+    const chat = this.renderRoot.querySelector("ai-chat-panel")
+    await chat?.updateComplete
+    chat?.focusComposer()
+  }
+
   selectTool(tool: ToolboxTool | null, expand = false) {
     if(tool && (this.preview ? tool !== "Feedback" : tool === "Feedback")) return
     if(tool === "AI" && this.disableAI) return
@@ -1822,6 +1795,7 @@ export class DomEditorToolbox extends EditingControls {
 
   protected willUpdate(changed: Map<string, unknown>) {
     super.willUpdate(changed)
+    if(this.activeTool === "AI") this.aiChatStarted = true
     if(changed.has("preview")) {
       if(this.preview) {
         this.normalTool = this.activeTool === "Feedback" ? null : this.activeTool
@@ -2129,7 +2103,7 @@ export class DomEditorToolbox extends EditingControls {
             ${this.activeTool === "Edit" && !this.documentSelected && !popupPartSelected ? this.renderWidgetSharing() : ""}
             ${this.activeTool && this.activeTool !== "AI" && this.activeTool !== "Review" && this.activeTool !== "Distribute" ? this.renderDrawers() : ""}
             ${this.activeTool === "Edit" && !this.documentSelected ? this.renderShapeDrawer() : ""}
-            <div class="ai-toolbox-content" ?hidden=${this.activeTool !== "AI"}></div>
+            <div class="ai-toolbox-content" ?hidden=${this.activeTool !== "AI"}>${this.activeTool === "AI" || this.aiChatStarted ? html`<ai-chat-panel></ai-chat-panel>` : ""}</div>
           </div>
           ${this.activeTool === "Review" ? this.renderReviewFooter() : ""}
         </aside>

@@ -108,7 +108,7 @@ describe("AIProviderStore", () => {
     const expected = {
       openai: ["OpenAI", "https://api.openai.com/v1", "bearer"],
       claude: ["Claude", "https://api.anthropic.com/v1", "x-api-key"],
-      gemini: ["Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "bearer"],
+      gemini: ["Gemini", "https://generativelanguage.googleapis.com/v1beta", "x-goog-api-key"],
       mistral: ["Mistral", "https://api.mistral.ai/v1", "bearer"],
       deepseek: ["DeepSeek", "https://api.deepseek.com", "bearer"],
       xai: ["xAI", "https://api.x.ai/v1", "bearer"],
@@ -130,7 +130,7 @@ describe("AIProviderStore", () => {
 
   it("adds Anthropic's browser opt-in headers only for the Anthropic API", () => {
     expect(aiProviderRequestHeaders(createAIProvider("claude"))).toEqual({
-      "anthropic-version": "2023-06-01",
+      "anthropic-version": "2026-10-21",
       "anthropic-dangerous-direct-browser-access": "true",
     })
     expect(aiProviderRequestHeaders({...createAIProvider("custom"), baseUrl: "https://api.anthropic.com/v1/"})).toHaveProperty("anthropic-dangerous-direct-browser-access", "true")

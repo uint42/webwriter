@@ -1,0 +1,752 @@
+import {LitElement, css, html, nothing} from "lit"
+import {unsafeHTML} from "lit/directives/unsafe-html.js"
+import {unsafeSVG} from "lit/directives/unsafe-svg.js"
+import {repeat} from "lit/directives/repeat.js"
+import {classMap} from "lit/directives/class-map.js"
+import plusIcon from "@tabler/icons/outline/plus.svg?raw"
+import arrowUpIcon from "@tabler/icons/outline/arrow-up.svg?raw"
+import stopIcon from "@tabler/icons/filled/player-stop.svg?raw"
+import xIcon from "@tabler/icons/outline/x.svg?raw"
+import chevronRight from "@tabler/icons/outline/chevron-right.svg?raw"
+import fileTextIcon from "@tabler/icons/outline/file-text.svg?raw"
+import pdfIcon from "@tabler/icons/outline/file-type-pdf.svg?raw"
+import alertIcon from "@tabler/icons/outline/alert-triangle.svg?raw"
+import newChatIcon from "@tabler/icons/outline/message-plus.svg?raw"
+import retryIcon from "@tabler/icons/outline/refresh.svg?raw"
+import sparklesIcon from "@tabler/icons/outline/sparkles.svg?raw"
+import {aiChatSystemPrompt, streamAIChat, type AIChatAttachment, type AIChatTurn, type AINativeTurn, aiProtocol} from "../ai-chat"
+import {aiModelInfo, aiProviderModels, resolveAIModelEffort, type AIModelInfo, type AIReasoningDisplay} from "../ai-models"
+import {isAIEffort, sharedAIProviderStore, type AIEffort, type AIProviderConfig, type AIProviderStore} from "../ai-provider"
+import {StreamingMarkdown, loadMarkdownMath} from "../ai-markdown"
+import {SiteLanguageController, t} from "../site-language"
+import "./ai-model-picker"
+import {aiMarkdownStyles} from "./ai-markdown.styles"
+
+const icon = (svg: string) => unsafeSVG(svg)
+
+type UserMessage = {id: string, role: "user", text: string, attachments: AIChatAttachment[]}
+type AssistantMessage = {
+  id: string
+  role: "assistant"
+  providerId: string
+  model: string
+  text: string
+  /** Reasoning as the model shows it: summary sections, or the raw chain of thought as one section. */
+  reasoning: string[]
+  reasoningDisplay: AIReasoningDisplay | null
+  thinkingStarted?: number
+  thinkingEnded?: number
+  status: "waiting" | "thinking" | "writing" | "done" | "stopped" | "error"
+  error?: string
+  stopReason?: string
+  native?: AINativeTurn
+}
+type ChatMessage = UserMessage | AssistantMessage
+
+const SELECTION_KEY = "webwriter.ai.chat.v1"
+type StoredSelection = {providerId?: string, model?: string, efforts?: Record<string, AIEffort>}
+
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_PDF_BYTES = 32 * 1024 * 1024
+const MAX_TEXT_BYTES = 1024 * 1024
+const textExtensions = /\.(?:txt|md|markdown|csv|tsv|json|jsonc|xml|html?|css|js|mjs|ts|tsx|jsx|py|java|c|cpp|h|cs|go|rs|rb|php|sh|ya?ml|toml|ini|tex|bib|sql|svg|log|srt|vtt)$/i
+const imageTypes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+
+const readStored = (): StoredSelection => {
+  try { return JSON.parse(localStorage.getItem(SELECTION_KEY) ?? "{}") as StoredSelection }
+  catch { return {} }
+}
+const writeStored = (value: StoredSelection) => {
+  try { localStorage.setItem(SELECTION_KEY, JSON.stringify(value)) }
+  catch { /* Storage unavailable: the choice lasts this session. */ }
+}
+
+const uid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+
+const base64 = (buffer: ArrayBuffer) => {
+  const bytes = new Uint8Array(buffer)
+  let binary = ""
+  for(let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
+  return btoa(binary)
+}
+
+const formatBytes = (size: number) => size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${Math.round(size / 1024)} KB` : `${(size / 1024 / 1024).toFixed(1)} MB`
+
+const attachmentKind = (file: File): AIChatAttachment["kind"] | null => {
+  if(imageTypes.has(file.type)) return "image"
+  if(file.type === "application/pdf" || /\.pdf$/i.test(file.name)) return "pdf"
+  if(file.type.startsWith("text/") || /json|xml|javascript|yaml|csv/.test(file.type) || textExtensions.test(file.name)) return "text"
+  return null
+}
+
+/** The heading of the latest summary section, or its last sentence: what the model is thinking about now. */
+export function currentReasoningTitle(sections: readonly string[]) {
+  const section = [...sections].reverse().find(text => text.trim())?.trim() ?? ""
+  const headings = [...section.matchAll(/^(?:\*\*(.+?)\*\*|#{1,6}\s+(.+))\s*$/gm)]
+  const heading = headings.at(-1)
+  if(heading) return (heading[1] ?? heading[2]).trim()
+  const paragraph = section.split(/\n\s*\n/).at(-1)?.replace(/\s+/g, " ").trim() ?? ""
+  return paragraph.replace(/[*_`#]/g, "")
+}
+
+const seconds = (message: AssistantMessage) => message.thinkingStarted
+  ? Math.max(1, Math.round(((message.thinkingEnded ?? Date.now()) - message.thinkingStarted) / 1000)) : 0
+
+/**
+ * The AI chat in the editor's sidebar: a conversation with any configured provider, streamed with
+ * the model's reasoning, rendered as Markdown with code and math, with attachments the selected
+ * model can read.
+ */
+export class AIChatPanel extends LitElement {
+  static properties = {
+    messages: {state: true},
+    draft: {state: true},
+    attachments: {state: true},
+    providers: {state: true},
+    providerId: {state: true},
+    model: {state: true},
+    effort: {state: true},
+    busy: {state: true},
+    notice: {state: true},
+    dragging: {state: true},
+    expanded: {state: true},
+  }
+
+  store: AIProviderStore = sharedAIProviderStore
+  private messages: ChatMessage[] = []
+  private draft = ""
+  private attachments: AIChatAttachment[] = []
+  private providers: AIProviderConfig[] = []
+  private providerId = ""
+  private model = ""
+  private effort: AIEffort | "" = ""
+  private busy = false
+  private notice = ""
+  private dragging = false
+  /** Reasoning blocks the user opened. */
+  private expanded = new Set<string>()
+  private abort: AbortController | null = null
+  private dragDepth = 0
+  private stickToBottom = true
+  private frame = 0
+  private readonly renderers = new Map<string, StreamingMarkdown>()
+  private readonly attachmentURLs = new Map<string, string>()
+  protected readonly locale = new SiteLanguageController(this)
+
+  static styles = [aiMarkdownStyles, css`
+    :host {
+      position: relative; display: flex; flex-direction: column; box-sizing: border-box; height: 100%; min-height: 0;
+      color: #2f3742; background: #f2f2f2; font: .8125rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      container-type: inline-size;
+    }
+    button {font: inherit; color: inherit}
+    svg {display: block; width: 100%; height: 100%}
+    [hidden] {display: none !important}
+
+    .messages {
+      flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: .75rem .85rem 1rem; scrollbar-gutter: stable;
+      /* Text scrolling under the message box fades out instead of being cut off. */
+      /* The scrollbar column stays solid. */
+      mask-image: linear-gradient(to bottom, #000 calc(100% - 1.25rem), transparent), linear-gradient(#000, #000);
+      mask-size: calc(100% - var(--scrollbar-width, 0px)) 100%, var(--scrollbar-width, 0px) 100%;
+      mask-position: left top, right top;
+      mask-repeat: no-repeat;
+    }
+    /* The toolbox around the chat turns off text selection for its controls. */
+    .thread {-webkit-user-select: text; user-select: text}
+    .thread {display: flex; flex-direction: column; gap: 1rem; max-width: 48rem; margin: 0 auto; padding-top: 1.75rem}
+    .new-chat {
+      position: absolute; z-index: 2; top: .4rem; right: .5rem; display: grid; place-items: center; width: 1.75rem; height: 1.75rem;
+      padding: .3rem; border: 0; border-radius: .45rem; color: #526b86; background: rgb(242 242 242 / 85%); cursor: pointer;
+    }
+    .new-chat:hover {background: #e4e7eb; color: #2f3742}
+    .new-chat:focus-visible {outline: 2px solid #3977c7}
+
+    .empty {display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .4rem; height: 100%; padding: 1rem; text-align: center; color: #64748b}
+    .empty .mark {width: 2rem; height: 2rem; color: #3977c7; opacity: .85}
+    .empty h2 {margin: .25rem 0 0; font-size: 1rem; font-weight: 600; color: #2f3742}
+    .empty p {margin: 0; max-width: 22rem}
+    .empty button {margin-top: .5rem; padding: .4rem .8rem; border: 1px solid #c8d2df; border-radius: .5rem; background: #fff; cursor: pointer; font-size: .78rem}
+    .empty button:hover {border-color: #3977c7}
+
+    .user {display: flex; flex-direction: column; align-items: flex-end; gap: .35rem}
+    .bubble {
+      max-width: min(85%, 36rem); padding: .5rem .8rem; border-radius: 1.1rem 1.1rem .35rem 1.1rem;
+      background: #e2e5e9; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .user-attachments {display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .35rem; max-width: 85%}
+    .user-attachments img {display: block; max-width: 9rem; max-height: 7rem; border-radius: .6rem; border: 1px solid #e1e7ee; object-fit: cover}
+
+    .assistant {min-width: 0}
+    .assistant .markdown {overflow-wrap: anywhere}
+    .waiting {display: inline-flex; gap: .25rem; padding: .35rem 0}
+    .waiting span {width: .4rem; height: .4rem; border-radius: 50%; background: #9aa9bb; animation: var(--ww-ui-animation, pulse 1.2s ease-in-out infinite)}
+    .waiting span:nth-child(2) {animation-delay: .15s}
+    .waiting span:nth-child(3) {animation-delay: .3s}
+    @keyframes pulse {0%, 80%, 100% {opacity: .25; transform: scale(.8)} 40% {opacity: 1; transform: scale(1)}}
+
+    .reasoning {margin: 0 0 .4rem; color: #64748b}
+    .reasoning-toggle {
+      display: inline-flex; align-items: center; gap: .35rem; max-width: 100%; min-width: 0; padding: .1rem .2rem .1rem 0;
+      border: 0; background: transparent; cursor: pointer; text-align: left; color: inherit;
+    }
+    .reasoning-toggle:disabled {cursor: default}
+    .reasoning-toggle:hover:not(:disabled) {color: #2f3742}
+    .reasoning-toggle:focus-visible {outline: 2px solid #3977c7; border-radius: .3rem}
+    .reasoning-toggle .chevron {width: .85rem; height: .85rem; flex: 0 0 auto; transition: var(--ww-ui-transition, transform 150ms ease)}
+    .reasoning-toggle[aria-expanded="true"] .chevron {transform: rotate(90deg)}
+    .reasoning-title {overflow: hidden; text-overflow: ellipsis; white-space: nowrap}
+    .reasoning-title.live {
+      background: linear-gradient(90deg, #64748b 0%, #64748b 40%, #b7c2cf 50%, #64748b 60%, #64748b 100%);
+      background-size: 250% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+      animation: var(--ww-ui-animation, shimmer 2.2s linear infinite);
+    }
+    @keyframes shimmer {from {background-position: 100% 0} to {background-position: -150% 0}}
+    .spinner {
+      flex: 0 0 auto; width: .8rem; height: .8rem; box-sizing: border-box; border: 2px solid #c8d2df; border-top-color: #3977c7;
+      border-radius: 50%; animation: var(--ww-ui-animation, spin .8s linear infinite);
+    }
+    @keyframes spin {to {transform: rotate(360deg)}}
+    .reasoning-body {
+      margin: .35rem 0 .2rem .4rem; padding: .1rem 0 .1rem .75rem; border-left: 2px solid #d7dce2;
+      color: #64748b; font-size: .78rem; max-height: 18rem; overflow-y: auto;
+    }
+    .reasoning-body.raw {white-space: pre-wrap; overflow-wrap: anywhere}
+
+    .error {display: flex; gap: .5rem; align-items: flex-start; margin-top: .4rem; padding: .5rem .65rem; border: 1px solid #f1c7c2; border-radius: .6rem; background: #fdf3f2; color: #8a2d22}
+    .error svg {width: 1rem; height: 1rem; flex: 0 0 auto; margin-top: .1rem}
+    .error-text {flex: 1; min-width: 0; overflow-wrap: anywhere}
+    .error button, .retry {display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: .4rem; background: transparent; cursor: pointer; font-size: .75rem}
+    .retry svg {width: .8rem; height: .8rem}
+    .stop-note {margin-top: .3rem; font-size: .75rem; color: #7d8998}
+
+    .composer-area {padding: 0 .6rem .6rem}
+    .notice {display: flex; align-items: center; gap: .4rem; margin: 0 .2rem .35rem; font-size: .75rem; color: #8a5a00}
+    .notice svg {width: .9rem; height: .9rem; flex: 0 0 auto}
+    .notice button {margin-left: auto; width: 1rem; height: 1rem; padding: 0; border: 0; background: transparent; cursor: pointer; color: inherit}
+    form {
+      display: flex; flex-direction: column; border: 1px solid #c8d2df; border-radius: 1rem; background: #fff;
+      box-shadow: 0 .1rem .35rem rgb(15 23 42 / 6%); transition: var(--ww-ui-transition, border-color 120ms ease, box-shadow 120ms ease);
+    }
+    form:focus-within {border-color: #b4c0ce}
+    .chips {display: flex; flex-wrap: wrap; gap: .35rem; padding: .5rem .5rem 0}
+    .chip {
+      position: relative; display: inline-flex; align-items: center; gap: .4rem; max-width: 12rem; height: 2.4rem; padding: 0 1.6rem 0 .3rem;
+      border: 1px solid #dbe2ea; border-radius: .6rem; background: #f7f9fb; font-size: .72rem;
+    }
+    .chip.unsupported {border-color: #e8b65c; background: #fff8eb}
+    .chip img {width: 1.9rem; height: 1.9rem; border-radius: .4rem; object-fit: cover}
+    .chip .file-icon {display: grid; place-items: center; width: 1.9rem; height: 1.9rem; padding: .35rem; box-sizing: border-box; border-radius: .4rem; background: #e6edf5; color: #526b86}
+    .chip-text {display: flex; flex-direction: column; min-width: 0; line-height: 1.2}
+    .chip-name {overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500}
+    .chip-size {color: #7d8998}
+    .chip-remove {position: absolute; top: .25rem; right: .25rem; width: 1rem; height: 1rem; padding: .1rem; border: 0; border-radius: 50%; background: transparent; cursor: pointer; color: #7d8998}
+    .chip-remove:hover {background: #e1e7ee; color: #2f3742}
+    textarea {
+      box-sizing: border-box; width: 100%; min-height: 2.6rem; max-height: 16rem; padding: .65rem .8rem .2rem;
+      border: 0; outline: 0; resize: none; background: transparent; color: inherit; font: inherit; line-height: 1.45;
+      field-sizing: content; overflow-y: auto;
+    }
+    textarea::placeholder {color: #8b97a6}
+    .bar {display: flex; align-items: center; gap: .25rem; padding: .25rem .35rem .35rem}
+    .bar-spacer {flex: 1}
+    .icon-button {
+      display: grid; place-items: center; width: 1.75rem; height: 1.75rem; flex: 0 0 auto; padding: .3rem; box-sizing: border-box;
+      border: 0; border-radius: 50%; background: transparent; color: #526b86; cursor: pointer;
+    }
+    .icon-button:hover:not(:disabled) {background: #eef2f6; color: #2f3742}
+    .icon-button:focus-visible, .send:focus-visible {outline: 2px solid #3977c7; outline-offset: 1px}
+    .send {
+      display: grid; place-items: center; width: 1.85rem; height: 1.85rem; flex: 0 0 auto; padding: .35rem; box-sizing: border-box;
+      border: 0; border-radius: 50%; color: #fff; background: #3977c7; cursor: pointer; transition: var(--ww-ui-transition, background-color 120ms ease);
+    }
+    .send:hover:not(:disabled) {background: #1e4f87}
+    .send:disabled {color: #8b97a6; background: #e0e5eb; cursor: default}
+    .send.stop {background: #2f3742; padding: .45rem}
+    .send.stop:hover {background: #111827}
+    ai-model-picker {min-width: 0; flex: 0 1 auto}
+
+    .drop-overlay {
+      position: absolute; inset: .4rem; z-index: 5; display: grid; place-items: center; border: 2px dashed #3977c7; border-radius: 1rem;
+      background: rgb(237 242 248 / 92%); color: #1e4f87; font-weight: 600; pointer-events: none;
+    }
+    input[type=file] {display: none}
+  `]
+
+  connectedCallback() {
+    super.connectedCallback()
+    this.store.addEventListener("change", this.syncProviders)
+    this.syncProviders()
+    // Answers rendered before the formula renderer arrived show TeX until this update.
+    void loadMarkdownMath().then(() => this.requestUpdate())
+  }
+
+  disconnectedCallback() {
+    super.disconnectedCallback()
+    this.store.removeEventListener("change", this.syncProviders)
+    cancelAnimationFrame(this.frame)
+  }
+
+  /** Focuses the message box, as when the sidebar opens. */
+  focusComposer() {
+    this.renderRoot.querySelector<HTMLTextAreaElement>("textarea")?.focus()
+  }
+
+  private syncProviders = () => {
+    this.providers = this.store.providers
+    const stored = readStored()
+    const current = this.providers.find(provider => provider.id === this.providerId)
+    if(current && this.model) return this.applyEffort()
+    const provider = this.providers.find(item => item.id === stored.providerId) ?? this.store.activeProvider ?? this.providers[0]
+    if(!provider) {
+      this.providerId = this.model = ""
+      return
+    }
+    const {featured, more} = aiProviderModels(provider)
+    const models = [...featured, ...more].map(model => model.id)
+    this.providerId = provider.id
+    this.model = stored.providerId === provider.id && stored.model ? stored.model
+      : models.includes(provider.defaultModel) ? provider.defaultModel
+      : (featured.find(model => model.recommended) ?? featured[0])?.id ?? provider.defaultModel ?? ""
+    this.applyEffort()
+  }
+
+  private get provider() {
+    return this.providers.find(provider => provider.id === this.providerId)
+  }
+
+  private get modelInfo(): AIModelInfo | undefined {
+    const provider = this.provider
+    return provider && this.model ? aiModelInfo(provider.preset, this.model) : undefined
+  }
+
+  private applyEffort() {
+    const info = this.modelInfo
+    const preferred = readStored().efforts?.[`${this.providerId}/${this.model}`]
+    this.effort = info ? resolveAIModelEffort(info, isAIEffort(preferred) ? preferred : undefined) ?? "" : ""
+  }
+
+  private handleModelChange = (event: CustomEvent<{providerId: string, model: string}>) => {
+    this.providerId = event.detail.providerId
+    this.model = event.detail.model
+    writeStored({...readStored(), providerId: this.providerId, model: this.model})
+    this.applyEffort()
+    this.focusComposer()
+  }
+
+  private handleEffortChange = (event: CustomEvent<{effort: AIEffort}>) => {
+    this.effort = event.detail.effort
+    const stored = readStored()
+    writeStored({...stored, efforts: {...stored.efforts, [`${this.providerId}/${this.model}`]: event.detail.effort}})
+  }
+
+  private requestSettings = () => {
+    this.dispatchEvent(new Event("ai-settings-request", {bubbles: true, composed: true}))
+  }
+
+  // Attachments
+
+  private accepts(kind: AIChatAttachment["kind"], info = this.modelInfo) {
+    if(kind === "text") return true
+    if(!info) return false
+    return kind === "image" ? Boolean(info.input?.image) : Boolean(info.input?.pdf)
+  }
+
+  private get acceptAttribute() {
+    return [
+      "text/*,.md,.csv,.json,.xml,.html,.css,.js,.ts,.py,.tex,.yaml,.yml,.svg",
+      this.accepts("image") ? "image/png,image/jpeg,image/gif,image/webp" : "",
+      this.accepts("pdf") ? "application/pdf,.pdf" : "",
+    ].filter(Boolean).join(",")
+  }
+
+  private async addFiles(files: Iterable<File>) {
+    const problems: string[] = []
+    const added: AIChatAttachment[] = []
+    const modelName = this.modelInfo?.name ?? t("This model")
+    for(const file of files) {
+      const kind = attachmentKind(file)
+      if(!kind) { problems.push(`${file.name}: ${t("this file type cannot be attached")}`); continue }
+      if(!this.accepts(kind)) { problems.push(`${modelName} ${kind === "image" ? t("cannot read images") : t("cannot read PDFs")}`); continue }
+      const limit = kind === "image" ? MAX_IMAGE_BYTES : kind === "pdf" ? MAX_PDF_BYTES : MAX_TEXT_BYTES
+      if(file.size > limit) { problems.push(`${file.name}: ${t("larger than")} ${formatBytes(limit)}`); continue }
+      try {
+        const data = kind === "text" ? await file.text() : base64(await file.arrayBuffer())
+        const attachment: AIChatAttachment = {id: uid(), name: file.name || t("Pasted image"), mimeType: kind === "pdf" ? "application/pdf" : file.type || "text/plain", size: file.size, kind, data}
+        if(kind === "image") this.attachmentURLs.set(attachment.id, URL.createObjectURL(file))
+        added.push(attachment)
+      }
+      catch {
+        problems.push(`${file.name}: ${t("could not be read")}`)
+      }
+    }
+    if(added.length) this.attachments = [...this.attachments, ...added]
+    this.notice = [...new Set(problems)].join(". ")
+    if(added.length) this.focusComposer()
+  }
+
+  private removeAttachment(id: string) {
+    this.attachments = this.attachments.filter(attachment => attachment.id !== id)
+    // Kept while a sent message still shows it.
+    if(!this.messages.some(message => message.role === "user" && message.attachments.some(attachment => attachment.id === id))) {
+      const url = this.attachmentURLs.get(id)
+      if(url) URL.revokeObjectURL(url)
+      this.attachmentURLs.delete(id)
+    }
+  }
+
+  private chooseFiles = () => this.renderRoot.querySelector<HTMLInputElement>("input[type=file]")?.click()
+
+  private handleFileInput = (event: Event) => {
+    const input = event.target as HTMLInputElement
+    void this.addFiles(input.files ?? [])
+    input.value = ""
+  }
+
+  private handlePaste = (event: ClipboardEvent) => {
+    const files = [...event.clipboardData?.files ?? []]
+    if(!files.length) return
+    event.preventDefault()
+    void this.addFiles(files)
+  }
+
+  private hasFiles = (event: DragEvent) => [...event.dataTransfer?.types ?? []].includes("Files")
+
+  private handleDragEnter = (event: DragEvent) => {
+    if(!this.hasFiles(event)) return
+    event.preventDefault()
+    this.dragDepth++
+    this.dragging = true
+  }
+
+  private handleDragOver = (event: DragEvent) => {
+    if(!this.hasFiles(event)) return
+    event.preventDefault()
+    if(event.dataTransfer) event.dataTransfer.dropEffect = "copy"
+  }
+
+  private handleDragLeave = (event: DragEvent) => {
+    if(!this.hasFiles(event)) return
+    this.dragDepth = Math.max(0, this.dragDepth - 1)
+    if(!this.dragDepth) this.dragging = false
+  }
+
+  private handleDrop = (event: DragEvent) => {
+    if(!this.hasFiles(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    this.dragDepth = 0
+    this.dragging = false
+    void this.addFiles(event.dataTransfer?.files ?? [])
+  }
+
+  // Sending
+
+  private get unsupportedAttachments() {
+    return this.attachments.filter(attachment => !this.accepts(attachment.kind))
+  }
+
+  private get canSend() {
+    return !this.busy && Boolean(this.provider && this.model) && Boolean(this.draft.trim() || this.attachments.length)
+      && !this.unsupportedAttachments.length
+  }
+
+  private handleKeydown = (event: KeyboardEvent) => {
+    if(event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return
+    event.preventDefault()
+    if(this.canSend) void this.send()
+  }
+
+  private handleSubmit = (event: SubmitEvent) => {
+    event.preventDefault()
+    if(this.busy) this.stop()
+    else if(this.canSend) void this.send()
+  }
+
+  private stop() {
+    this.abort?.abort()
+  }
+
+  private newChat = () => {
+    this.stop()
+    this.messages = []
+    this.renderers.clear()
+    this.expanded = new Set()
+    this.notice = ""
+    for(const [id, url] of this.attachmentURLs) {
+      if(!this.attachments.some(attachment => attachment.id === id)) {
+        URL.revokeObjectURL(url)
+        this.attachmentURLs.delete(id)
+      }
+    }
+    this.focusComposer()
+  }
+
+  private async send() {
+    const text = this.draft.trim()
+    const user: UserMessage = {id: uid(), role: "user", text, attachments: this.attachments}
+    this.messages = [...this.messages, user]
+    this.draft = ""
+    this.attachments = []
+    this.notice = ""
+    this.stickToBottom = true
+    await this.respond()
+  }
+
+  private retry(message: AssistantMessage) {
+    this.messages = this.messages.filter(candidate => candidate !== message)
+    void this.respond()
+  }
+
+  /** Conversation turns for the provider; answers that failed or carry nothing are left out. */
+  private turns(): AIChatTurn[] {
+    return this.messages.flatMap((message): AIChatTurn[] => {
+      if(message.role === "user") return [{role: "user", text: message.text, attachments: message.attachments}]
+      if(message.status === "error" || !message.text && !message.native) return []
+      // A stopped answer goes back as plain text: its reasoning is incomplete.
+      return [{role: "assistant", text: message.text, ...message.status === "done" && message.native ? {native: message.native} : {}}]
+    })
+  }
+
+  private async respond() {
+    const provider = this.provider
+    if(!provider || !this.model) return
+    const info = this.modelInfo
+    const assistant: AssistantMessage = {
+      id: uid(), role: "assistant", providerId: provider.id, model: this.model, text: "", reasoning: [],
+      reasoningDisplay: null, status: "waiting",
+    }
+    this.messages = [...this.messages, assistant]
+    const controller = new AbortController()
+    this.abort = controller
+    this.busy = true
+    const effort = this.effort || undefined
+    const update = (changes: Partial<AssistantMessage>) => {
+      Object.assign(assistant, changes)
+      this.scheduleRender()
+    }
+    const endThinking = () => {
+      if(assistant.thinkingStarted && !assistant.thinkingEnded) assistant.thinkingEnded = Date.now()
+    }
+    try {
+      const result = await streamAIChat({
+        provider,
+        apiKey: this.store.keyFor(provider) || undefined,
+        fetch: this.store.fetchFor(provider),
+        model: this.model,
+        effort,
+        system: aiChatSystemPrompt(provider),
+        turns: this.turns(),
+        signal: controller.signal,
+        onEvent: event => {
+          switch(event.type) {
+            case "thinking":
+              if(!assistant.thinkingStarted) assistant.thinkingStarted = Date.now()
+              assistant.reasoningDisplay ??= info?.reasoning === "raw" ? "raw" : "hidden"
+              if(assistant.status === "waiting") assistant.status = "thinking"
+              break
+            case "reasoning-section":
+              if(assistant.reasoning.at(-1)?.trim() !== "") assistant.reasoning.push("")
+              break
+            case "reasoning":
+              if(!assistant.thinkingStarted) assistant.thinkingStarted = Date.now()
+              // Summaries win: some providers send both kinds.
+              if(assistant.reasoningDisplay !== "summary") assistant.reasoningDisplay = event.display
+              if(!assistant.reasoning.length) assistant.reasoning.push("")
+              assistant.reasoning[assistant.reasoning.length - 1] += event.delta
+              if(assistant.status === "waiting") assistant.status = "thinking"
+              break
+            case "text":
+              endThinking()
+              assistant.text += event.delta
+              assistant.status = "writing"
+              break
+          }
+          this.scheduleRender()
+        },
+      })
+      endThinking()
+      update({
+        status: "done",
+        stopReason: result.stopReason,
+        native: result.native === undefined ? undefined : {protocol: aiProtocol(provider), providerId: provider.id, model: assistant.model, data: result.native},
+      })
+    }
+    catch(error) {
+      endThinking()
+      if(controller.signal.aborted) update({status: "stopped"})
+      else update({status: "error", error: error instanceof Error ? error.message : String(error)})
+    }
+    finally {
+      if(this.abort === controller) this.abort = null
+      this.busy = false
+      this.messages = [...this.messages]
+    }
+  }
+
+  /** Streamed pieces arrive faster than frames; render at most once per frame. */
+  private scheduleRender() {
+    if(this.frame) return
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0
+      this.messages = [...this.messages]
+    })
+  }
+
+  private handleScroll = (event: Event) => {
+    const element = event.currentTarget as HTMLElement
+    this.stickToBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 48
+  }
+
+  protected updated(changed: Map<string, unknown>) {
+    if(changed.has("messages") && this.stickToBottom) {
+      const scroller = this.renderRoot.querySelector<HTMLElement>(".messages")
+      if(scroller) scroller.scrollTop = scroller.scrollHeight
+    }
+  }
+
+  // Rendering
+
+  private toggleReasoning(id: string) {
+    const expanded = new Set(this.expanded)
+    if(expanded.has(id)) expanded.delete(id)
+    else expanded.add(id)
+    this.expanded = expanded
+  }
+
+  private renderReasoning(message: AssistantMessage) {
+    if(!message.thinkingStarted) return nothing
+    const live = message.status === "thinking"
+    const text = message.reasoning.join("\n\n").trim()
+    const expandable = Boolean(text)
+    const open = expandable && this.expanded.has(message.id)
+    const title = live
+      ? message.reasoningDisplay === "summary" && currentReasoningTitle(message.reasoning) || t("Thinking…")
+      : `${t("Thought for")} ${seconds(message)} s`
+    const markdown = open && message.reasoningDisplay === "summary" ? this.markdown(`${message.id}:reasoning`, text, live) : ""
+    return html`<div class="reasoning">
+      <button class="reasoning-toggle" type="button" ?disabled=${!expandable} aria-expanded=${open}
+        @click=${() => this.toggleReasoning(message.id)}>
+        ${live ? html`<span class="spinner" aria-hidden="true"></span>` : nothing}
+        <span class=${classMap({"reasoning-title": true, live})}>${title}</span>
+        ${expandable ? html`<span class="chevron">${icon(chevronRight)}</span>` : nothing}
+      </button>
+      ${open ? message.reasoningDisplay === "summary"
+        ? html`<div class="reasoning-body markdown">${unsafeHTML(markdown)}</div>`
+        : html`<div class="reasoning-body raw">${text}</div>` : nothing}
+    </div>`
+  }
+
+  private markdown(key: string, source: string, streaming: boolean) {
+    let renderer = this.renderers.get(key)
+    if(!renderer) this.renderers.set(key, renderer = new StreamingMarkdown())
+    return renderer.render(source, streaming)
+  }
+
+  private renderAttachmentPreview(attachment: AIChatAttachment) {
+    const url = this.attachmentURLs.get(attachment.id)
+    return attachment.kind === "image" && url
+      ? html`<img src=${url} alt=${attachment.name}>`
+      : html`<span class="file-icon">${icon(attachment.kind === "pdf" ? pdfIcon : fileTextIcon)}</span>`
+  }
+
+  private renderMessage(message: ChatMessage) {
+    if(message.role === "user") return html`<div class="user">
+      ${message.attachments.length ? html`<div class="user-attachments">${message.attachments.map(attachment => attachment.kind === "image" && this.attachmentURLs.has(attachment.id)
+        ? this.renderAttachmentPreview(attachment)
+        : html`<span class="chip">${this.renderAttachmentPreview(attachment)}<span class="chip-text"><span class="chip-name">${attachment.name}</span><span class="chip-size">${formatBytes(attachment.size)}</span></span></span>`)}</div>` : nothing}
+      ${message.text ? html`<div class="bubble">${message.text}</div>` : nothing}
+    </div>`
+    const streaming = message.status === "writing" || message.status === "thinking"
+    const latest = this.messages.at(-1) === message
+    return html`<div class="assistant">
+      ${this.renderReasoning(message)}
+      ${message.status === "waiting" ? html`<div class="waiting" role="status" aria-label=${t("Waiting for the answer")}><span></span><span></span><span></span></div>` : nothing}
+      ${message.text ? html`<div class="markdown" aria-busy=${streaming}>${unsafeHTML(this.markdown(message.id, message.text, streaming))}</div>` : nothing}
+      ${message.status === "error" ? html`<div class="error" role="alert">${icon(alertIcon)}<span class="error-text">${message.error}</span>
+        ${latest && !this.busy ? html`<button type="button" @click=${() => this.retry(message)}>${t("Retry")}</button>` : nothing}</div>` : nothing}
+      ${message.status === "stopped" ? html`<div class="stop-note">${t("Stopped")}${latest && !this.busy ? html` · <button class="retry" type="button" @click=${() => this.retry(message)}>${icon(retryIcon)}${t("Retry")}</button>` : nothing}</div>` : nothing}
+      ${message.status === "done" && message.stopReason ? html`<div class="stop-note">${
+        /length|max_tokens|max_output_tokens/.test(message.stopReason) ? t("The answer reached the model's length limit.")
+        : /refusal|safety|blocked|content_filter/.test(message.stopReason) ? t("The model declined to answer.")
+        : `${t("The answer ended early")} (${message.stopReason}).`}</div>` : nothing}
+    </div>`
+  }
+
+  private renderEmpty() {
+    if(!this.providers.length) return html`<div class="empty">
+      <span class="mark">${icon(sparklesIcon)}</span>
+      <h2>${t("Ask AI")}</h2>
+      <p>${t("Add an AI provider and its API key to start chatting. Keys stay in this browser.")}</p>
+      <button type="button" @click=${this.requestSettings}>${t("Open AI settings")}</button>
+    </div>`
+    return html`<div class="empty">
+      <span class="mark">${icon(sparklesIcon)}</span>
+      <h2>${t("Ask AI")}</h2>
+      <p>${t("Plan, write and improve your learning resource. Attach files or images for the model to read.")}</p>
+    </div>`
+  }
+
+  render() {
+    const unsupported = this.unsupportedAttachments
+    const modelName = this.modelInfo?.name ?? t("This model")
+    const notice = unsupported.length
+      ? `${modelName} ${unsupported.some(attachment => attachment.kind === "pdf") ? t("cannot read PDFs") : t("cannot read images")}. ${t("Remove the attachment or choose another model.")}`
+      : this.notice
+    return html`
+      <div class="messages" @scroll=${this.handleScroll} role="log" aria-live="polite" aria-label=${t("AI chat")}>
+        ${this.messages.length ? html`<div class="thread">${repeat(this.messages, message => message.id, message => this.renderMessage(message))}</div>`
+          : this.renderEmpty()}
+      </div>
+      ${this.messages.length ? html`<button class="new-chat" type="button" title=${t("New chat")} aria-label=${t("New chat")}
+        @click=${this.newChat}>${icon(newChatIcon)}</button>` : nothing}
+      <div class="composer-area">
+        ${notice ? html`<div class="notice" role="status">${icon(alertIcon)}<span>${notice}</span>
+          ${unsupported.length ? nothing : html`<button type="button" aria-label=${t("Dismiss")} @click=${() => { this.notice = "" }}>${icon(xIcon)}</button>`}</div>` : nothing}
+        <form @submit=${this.handleSubmit}>
+          ${this.attachments.length ? html`<div class="chips">${this.attachments.map(attachment => html`
+            <span class=${classMap({chip: true, unsupported: !this.accepts(attachment.kind)})} title=${attachment.name}>
+              ${this.renderAttachmentPreview(attachment)}
+              <span class="chip-text"><span class="chip-name">${attachment.name}</span><span class="chip-size">${formatBytes(attachment.size)}</span></span>
+              <button class="chip-remove" type="button" aria-label=${`${t("Remove")} ${attachment.name}`} @click=${() => this.removeAttachment(attachment.id)}>${icon(xIcon)}</button>
+            </span>`)}</div>` : nothing}
+          <textarea rows="1" .value=${this.draft} placeholder=${this.provider ? t("Ask anything…") : t("Add an AI provider in settings to start")}
+            aria-label=${t("Message")} ?disabled=${!this.provider}
+            @input=${(event: Event) => { this.draft = (event.target as HTMLTextAreaElement).value }}
+            @keydown=${this.handleKeydown} @paste=${this.handlePaste}></textarea>
+          <div class="bar">
+            <button class="icon-button" type="button" title=${t("Attach files")} aria-label=${t("Attach files")}
+              ?disabled=${!this.provider} @click=${this.chooseFiles}>${icon(plusIcon)}</button>
+            <input type="file" multiple accept=${this.acceptAttribute} @change=${this.handleFileInput}>
+            <ai-model-picker .providers=${this.providers} .providerId=${this.providerId} .model=${this.model} .effort=${this.effort}
+              @ai-model-change=${this.handleModelChange} @ai-effort-change=${this.handleEffortChange}></ai-model-picker>
+            <span class="bar-spacer"></span>
+            ${this.busy
+              ? html`<button class="send stop" type="submit" title=${t("Stop")} aria-label=${t("Stop")}>${icon(stopIcon)}</button>`
+              : html`<button class="send" type="submit" title=${t("Send")} aria-label=${t("Send")} ?disabled=${!this.canSend}>${icon(arrowUpIcon)}</button>`}
+          </div>
+        </form>
+      </div>
+      <div class="drop-overlay" ?hidden=${!this.dragging}>${t("Drop files to attach")}</div>
+    `
+  }
+
+  protected firstUpdated() {
+    // The bottom fade spares the scrollbar, whose width depends on the platform.
+    const scroller = this.renderRoot.querySelector<HTMLElement>(".messages")!
+    new ResizeObserver(() => scroller.style.setProperty("--scrollbar-width", `${scroller.offsetWidth - scroller.clientWidth}px`)).observe(scroller)
+    // The whole panel accepts dropped files.
+    this.addEventListener("dragenter", this.handleDragEnter)
+    this.addEventListener("dragover", this.handleDragOver)
+    this.addEventListener("dragleave", this.handleDragLeave)
+    this.addEventListener("drop", this.handleDrop)
+  }
+}
+
+if(!customElements.get("ai-chat-panel")) customElements.define("ai-chat-panel", AIChatPanel)
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "ai-chat-panel": AIChatPanel
+  }
+}

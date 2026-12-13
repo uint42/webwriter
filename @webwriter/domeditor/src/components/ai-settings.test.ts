@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import {afterEach, describe, expect, it, vi} from "vitest"
 import {AIProviderStore, createAIProvider} from "../ai-provider"
-import {listAIModels} from "../ai-client"
+import {listAIModels} from "../ai-chat"
 import {AISettingsDialog} from "./ai-settings"
 
-vi.mock("../ai-client", () => ({listAIModels: vi.fn()}))
+vi.mock("../ai-chat", () => ({listAIModels: vi.fn()}))
 
 afterEach(() => {
   document.body.replaceChildren()
@@ -307,7 +307,7 @@ describe("endpoint changes", () => {
     expect(editor.shadowRoot!.querySelector(".credential-status")!.textContent).toContain("endpoint changed")
     expect(editor.shadowRoot!.querySelector<HTMLButtonElement>(".models-refresh")!.disabled).toBe(true)
     await (editor as any).fetchModels()
-    expect(vi.mocked(listAIModels).mock.calls.map(([, key]) => key)).not.toContain("test-claude-key")
+    expect(vi.mocked(listAIModels).mock.calls.map(([, key]: unknown[]) => key)).not.toContain("test-claude-key")
 
     await (editor as any).save({preventDefault() {}})
     expect(store.provider(provider.id)!.baseUrl).toBe("https://attacker.example/v1")
