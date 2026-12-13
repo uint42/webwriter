@@ -93,6 +93,16 @@ const attachmentBlob = (attachment: AIChatAttachment) => {
   return new Blob([bytes], {type: attachment.mimeType})
 }
 
+/** Starting points shown in an empty chat; clicking one puts its prompt in the message box. */
+const STARTER_PROMPTS: readonly {label: string, prompt: string}[] = [
+  {label: "Suggest a design", prompt: "Suggest a design for the whole document and apply it: choose a fitting document theme on the body (font, text, link and accent colors, background) and give headings, notes, figures and widgets a calm, consistent look with WebWriter's style options. Keep the content as it is."},
+  {label: "Add media", prompt: "Add media where they help learners understand this document: graphics, formulas, tables and fitting widgets such as charts, maps or timelines. Embed images, audio, video or websites only from addresses in the document or my attachments, never invented ones."},
+  {label: "Make it interactive", prompt: "Make this document interactive: turn content that suits it into widgets, and after each part add tasks that let learners check their understanding, with correct answers and helpful feedback. Keep the existing text."},
+  {label: "Improve the structure", prompt: "Improve the structure of this document: a clear title, a short introduction with learning goals, headings in order, short paragraphs, lists where they help, and a summary at the end. Keep the content and widgets."},
+  {label: "Simplify the language", prompt: "Rewrite the text of this document in clear, simple language for the learners: short sentences, and popups that explain key terms. Keep the facts and the structure, and leave the widgets unchanged."},
+  {label: "Add a summary", prompt: "Add a short summary of the key points at the end of this document, and a details block with further background for learners who want more."},
+]
+
 /** Saves a streaming answer at most this often, so a reload loses little of it. */
 const STREAM_SAVE_INTERVAL_MS = 2000
 
@@ -250,12 +260,20 @@ export class AIChatPanel extends LitElement {
     .actions button:hover {background: #e4e7eb; color: #2f3742}
     .actions button:focus-visible {outline: 2px solid #3977c7; outline-offset: -2px}
 
-    .empty {display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .4rem; height: 100%; padding: 1rem; text-align: center; color: #64748b}
+    /* Fills the message area exactly (its padding included), so an empty chat does not scroll. */
+    .empty {display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .4rem; box-sizing: border-box; min-height: 100%; padding: 1rem; text-align: center; color: #64748b}
     .empty .mark {width: 2rem; height: 2rem; color: #3977c7; opacity: .85}
     .empty h2 {margin: .25rem 0 0; font-size: 1rem; font-weight: 600; color: #2f3742}
     .empty p {margin: 0; max-width: 22rem}
     .empty button {margin-top: .5rem; padding: .4rem .8rem; border: 1px solid #c8d2df; border-radius: .5rem; background: #fff; cursor: pointer; font-size: .78rem}
     .empty button:hover {border-color: #3977c7}
+    .prompts {display: flex; flex-wrap: wrap; justify-content: center; gap: .35rem; margin-top: .6rem; max-width: 24rem}
+    .empty .prompts button {
+      box-sizing: border-box; max-width: 100%; margin: 0; padding: .25rem .65rem; border: 1px solid #bdd5ef; border-radius: 999px;
+      color: #163f70; background: #fff; font: inherit; font-size: .74rem; line-height: 1.3; cursor: pointer;
+    }
+    .empty .prompts button:hover {border-color: #93b9e8; background: #eaf3fd}
+    .empty .prompts button:focus-visible {outline: 2px solid #3977c7; outline-offset: 1px}
 
     .user {display: flex; flex-direction: column; align-items: flex-end; gap: .35rem}
     .bubble {
@@ -1081,7 +1099,23 @@ export class AIChatPanel extends LitElement {
       <span class="mark">${icon(sparklesIcon)}</span>
       <h2>${t("Ask AI")}</h2>
       <p>${t("Plan, write and improve your learning resource. Attach files or images for the model to read.")}</p>
+      <div class="prompts" role="group" aria-label=${t("Prompts for the whole document")}>
+        ${STARTER_PROMPTS.map(item => html`<button type="button" title=${t(item.prompt)}
+          @click=${() => this.useStarterPrompt(t(item.prompt))}>${t(item.label)}</button>`)}
+      </div>
     </div>`
+  }
+
+  /** Puts a starter prompt in the message box, to send as it is or to adjust first. */
+  private useStarterPrompt(prompt: string) {
+    this.draft = prompt
+    void this.updateComplete.then(() => {
+      const field = this.renderRoot.querySelector<HTMLTextAreaElement>("form textarea")
+      if(!field) return
+      field.focus()
+      field.setSelectionRange(field.value.length, field.value.length)
+      field.dispatchEvent(new Event("input"))
+    })
   }
 
   render() {
